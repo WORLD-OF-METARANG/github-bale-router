@@ -1,6 +1,6 @@
 {
   "repo:ci-actions": {
-    "team_chat_id": "5598386950",
+    "team_chat_id": "5988951125",
     "project_title_fa": "موتور مرکزی CI/CD و دروازه امنیتی متارنگ",
     "project_title_en": "MetaRang Unified CI/CD & Security Engine",
     "enable_translation": true
@@ -12,7 +12,7 @@
     "enable_translation": true
   },
   "repo:security-http3-api": {
-    "team_chat_id": "444444",
+    "team_chat_id": "5598386950",
     "project_title_fa": "سرویس امنیتی HTTP/3 و ارتباطات ایمن",
     "project_title_en": "MetaRang Security HTTP/3 API",
     "enable_translation": true
@@ -24,7 +24,7 @@
     "enable_translation": true
   },
   "repo:ai-npc-engine": {
-    "team_chat_id": "3333333",
+    "team_chat_id": "5514146214",
     "project_title_fa": "موتور شخصیت‌های هوشمند NPC متارنگ",
     "project_title_en": "MetaRang AI NPC Engine",
     "enable_translation": true
@@ -36,37 +36,37 @@
     "enable_translation": true
   },
   "repo:admin-panel": {
-    "team_chat_id": "5703121948",
+    "team_chat_id": "5166904776",
     "project_title_fa": "پنل مدیریت جامع متارنگ",
     "project_title_en": "MetaRang Admin Panel",
     "enable_translation": true
   },
   "repo:sso-core": {
-    "team_chat_id": "5555555",
+    "team_chat_id": "5893559597",
     "project_title_fa": "سامانه احراز هویت یکپارچه (تونل زمان - هسته)",
     "project_title_en": "MetaRang SSO Core",
     "enable_translation": true
   },
   "repo:faqhub-api": {
-    "team_chat_id": "5555555",
+    "team_chat_id": "5592462467",
     "project_title_fa": "بکند سامانه پرسش و پاسخ (FAQHub API)",
     "project_title_en": "MetaRang FAQHub API",
     "enable_translation": true
   },
   "repo:map-api": {
-    "team_chat_id": "5555555",
+    "team_chat_id": "5540189949",
     "project_title_fa": "بکند نقشه ملی و داده‌های مکانی (Map API)",
     "project_title_en": "MetaRang Map API",
     "enable_translation": true
   },
   "repo:shop-3d-api": {
-    "team_chat_id": "5555555",
+    "team_chat_id": "5336516852",
     "project_title_fa": "بکند فروشگاه مدل‌های سه‌بعدی (3D Shop API)",
     "project_title_en": "MetaRang 3D Shop API",
     "enable_translation": true
   },
   "repo:app-reactjs": {
-    "team_chat_id": "5243326621",
+    "team_chat_id": "5619503559",
     "project_title_fa": "اپلیکیشن اصلی شهروندان متارنگ (ReactJS)",
     "project_title_en": "MetaRang Citizen Portal (ReactJS)",
     "enable_translation": true
@@ -78,115 +78,115 @@
     "enable_translation": true
   },
   "repo:sso-web": {
-    "team_chat_id": "5555555",
+    "team_chat_id": "5893559597",
     "project_title_fa": "رابط کاربری سامانه تونل زمان (SSO Web)",
     "project_title_en": "MetaRang SSO Web",
     "enable_translation": true
   },
   "repo:faqhub-web": {
-    "team_chat_id": "5555555",
+    "team_chat_id": "5592462467",
     "project_title_fa": "رابط کاربری سامانه پرسش و پاسخ (FAQHub Web)",
     "project_title_en": "MetaRang FAQHub Web",
     "enable_translation": true
   },
   "repo:map-web": {
-    "team_chat_id": "5555555",
+    "team_chat_id": "5540189949",
     "project_title_fa": "رابط کاربری نقشه سه‌بعدی متارنگ (Map Web)",
     "project_title_en": "MetaRang Map Web",
     "enable_translation": true
   },
   "repo:shop-3d-web": {
-    "team_chat_id": "5555555",
+    "team_chat_id": "5336516852",
     "project_title_fa": "رابط کاربری فروشگاه سه‌بعدی (3D Shop Web)",
     "project_title_en": "MetaRang 3D Shop Web",
     "enable_translation": true
   },
   "repo:ui-ux": {
-    "team_chat_id": "5555555",
+    "team_chat_id": "4548670704",
     "project_title_fa": "سیستم طراحی و رابط کاربری متارنگ (UI/UX)",
     "project_title_en": "MetaRang Design System & UI/UX",
     "enable_translation": true
   },
   "repo:token-psc": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "5502951929",
     "project_title_fa": "قرارداد هوشمند توکن PSC",
     "project_title_en": "MetaRang PSC Token Contract",
     "enable_translation": true
   },
   "repo:token-psd": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "4577890990",
     "project_title_fa": "قرارداد هوشمند توکن شهروندی PSD",
     "project_title_en": "MetaRang PSD Soulbound Token",
     "enable_translation": true
   },
   "repo:defi-uniswap-liquidity": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "5274171944",
     "project_title_fa": "استخر نقدینگی و دیفای متارنگ",
     "project_title_en": "MetaRang DeFi Uniswap Liquidity",
     "enable_translation": true
   },
   "repo:contracts-citizen-levels": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "5726846086",
     "project_title_fa": "قرارداد هوشمند سطوح شهروندی متارنگ",
     "project_title_en": "MetaRang Citizen Levels Contract",
     "enable_translation": true
   },
   "repo:contracts-sovereign-assets": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "6398858040",
     "project_title_fa": "قراردادهای دارایی‌های حاکمیتی و املاک متارنگ",
     "project_title_en": "MetaRang Sovereign Assets Contracts",
     "enable_translation": true
   },
   "repo:blockchain-abi": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "4529250228",
     "project_title_fa": "مرجع رابط‌های باینری قراردادهای هوشمند (ABI)",
     "project_title_en": "MetaRang Blockchain ABI Registry",
     "enable_translation": true
   },
   "repo:dao-governance": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "4861315173",
     "project_title_fa": "سازمان خودگردان غیرمتمرکز (DAO Governance)",
     "project_title_en": "MetaRang DAO Governance",
     "enable_translation": true
   },
   "repo:world-3d-client": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "4662887635",
     "project_title_fa": "کلاینت سه‌بعدی متارنگ (Unity 6)",
     "project_title_en": "MetaRang 3D World Client",
     "enable_translation": true
   },
   "repo:world-3d-server": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "4662887635",
     "project_title_fa": "سرور چندنفره دنیای سه‌بعدی متارنگ",
     "project_title_en": "MetaRang 3D World Server",
     "enable_translation": true
   },
   "repo:assets-3d-models": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "4478637823",
     "project_title_fa": "مخزن دارایی‌ها و مدل‌های سه‌بعدی متارنگ",
     "project_title_en": "MetaRang 3D Models Repository",
     "enable_translation": true
   },
   "repo:geo-maps": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "4677517077",
     "project_title_fa": "داده‌های جغرافیایی و نقشه‌های GeoJSON متارنگ",
     "project_title_en": "MetaRang Geographical Maps",
     "enable_translation": true
   },
   "repo:i18n-engine": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "5428605804",
     "project_title_fa": "موتور چندزبانه‌سازی متارنگ (۷ زبان)",
     "project_title_en": "MetaRang i18n Localization Engine",
     "enable_translation": true
   },
   "repo:task-hub": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "5906419774",
     "project_title_fa": "مرکز مدیریت تسک‌ها و تمپلیت‌های متارنگ",
     "project_title_en": "MetaRang Task Hub",
     "enable_translation": true
   },
   "repo:metarang-media": {
-    "team_chat_id": "6666666",
+    "team_chat_id": "4320166284",
     "project_title_fa": "مرکز رسانه، مستندات و آرشیو متارنگ",
     "project_title_en": "MetaRang Media & Archives",
     "enable_translation": true
@@ -220,7 +220,7 @@
     }
   },
   "repo:github-bale-router": {
-    "team_chat_id": "5598386950",
+    "team_chat_id": "4812582801",
     "project_title_fa": "روتر مرکزی اعلان‌های گیت و ربات‌های بله متارنگ",
     "project_title_en": "MetaRang Unified GitHub-to-Bale Router",
     "enable_translation": true
