@@ -1,0 +1,33 @@
+name: MetaRang Unified Governance, CI & Security
+
+on:
+  pull_request:
+    branches: [main, staging]
+    types: [opened, edited, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  security-events: write
+
+jobs:
+  governance:
+    if: github.event_name == 'pull_request'
+    uses: WORLD-OF-METARANG/ci-actions/.github/workflows/reusable-pr-governance.yml@v2
+
+  security-gate:
+    if: github.event_name == 'pull_request'
+    uses: WORLD-OF-METARANG/ci-actions/.github/workflows/gate-orchestrator.yml@v2
+    with:
+      enable_ai_review: true
+      primary_model: "gemini-3.8-flash"
+      fallback_model: "gemini-2.5-flash"
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+  semantic-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: WORLD-OF-METARANG/ci-actions/.github/workflows/reusable-semantic-release.yml@v2

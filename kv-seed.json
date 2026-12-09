@@ -239,5 +239,11 @@
       "متا رنگ": "متارنگ",
       "درخواست کشش": "پول‌ریکوئست"
     }
+  },
+  "repo:github-bale-router": {
+    "team_chat_id": "5598386950",
+    "project_title_fa": "روتر مرکزی اعلان‌های گیت و ربات‌های بله متارنگ",
+    "project_title_en": "MetaRang Unified GitHub-to-Bale Router",
+    "enable_translation": true
   }
 }
