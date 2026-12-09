@@ -1,0 +1,14 @@
+name = "metarang-github-bale-router"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+FALLBACK_DEV_CHAT_ID = "11111111"
+DEAD_LETTER_CHAT_ID = "2222222"
+
+[[kv_namespaces]]
+binding = "REPO_REGISTRY_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[ai]
+binding = "AI"
