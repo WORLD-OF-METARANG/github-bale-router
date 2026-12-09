@@ -191,27 +191,6 @@
     "project_title_en": "MetaRang Media & Archives",
     "enable_translation": true
   },
-  "repo:Metaverse-Rang-MCP": {
-    "alias_of": "ai-mcp-server"
-  },
-  "repo:Metaverse-Rang-Security-Gate": {
-    "alias_of": "ci-actions"
-  },
-  "repo:Metaverse-Rang-Microservice": {
-    "alias_of": "core-microservices"
-  },
-  "repo:Metaverse-Rang-Microservice-Admin-Panel": {
-    "alias_of": "admin-panel"
-  },
-  "repo:Metaverse-Rang-Front-ReactJS": {
-    "alias_of": "app-reactjs"
-  },
-  "repo:Model3d-Metaverse-Rang": {
-    "alias_of": "assets-3d-models"
-  },
-  "repo:Metaverse-Rang-UI-UX": {
-    "alias_of": "ui-ux"
-  },
   "config:translation_glossary": {
     "exact_replacements": {
       "WORLD-OF-METARANG": "WORLD-OF-METARANG",
@@ -244,6 +223,12 @@
     "team_chat_id": "5598386950",
     "project_title_fa": "روتر مرکزی اعلان‌های گیت و ربات‌های بله متارنگ",
     "project_title_en": "MetaRang Unified GitHub-to-Bale Router",
+    "enable_translation": true
+  },
+  "repo:.github": {
+    "team_chat_id": "5598386950",
+    "project_title_fa": "موتور مرکزی CI/CD و دروازه امنیتی متارنگ",
+    "project_title_en": "MetaRang Unified CI/CD & Security Engine",
     "enable_translation": true
   }
 }

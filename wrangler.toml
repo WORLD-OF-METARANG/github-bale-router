@@ -8,7 +8,7 @@ DEAD_LETTER_CHAT_ID = "2222222"
 
 [[kv_namespaces]]
 binding = "REPO_REGISTRY_KV"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "70b0f6ddd3694c09995fbe0a9b5aec7b"
 
 [ai]
 binding = "AI"
