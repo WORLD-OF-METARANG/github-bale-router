@@ -1,3 +1,4 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
 /**
  * ==============================================================================
  * WORLD-OF-METARANG — Unified GitHub-to-Bale Enterprise Router (v2.1.0)
@@ -1257,4 +1258,21 @@ function jsonResponse(obj, status = 200) {
     status,
     headers: { "Content-Type": "application/json; charset=utf-8" }
   });
+}
+
+
+// ==============================================================================
+// PRIVATE CLOUDFLARE RPC ENTRYPOINT (Service Binding from Governance Worker)
+// ==============================================================================
+export class BaleRouterRPC extends WorkerEntrypoint {
+  async notifyRepo(repoName, text, meta = {}) {
+    const cfg = await resolveRepoConfig(repoName || "task-hub", this.env);
+    const chatId = cfg.team_chat_id || this.env.FALLBACK_DEV_CHAT_ID;
+    await sendWithThreeBotPool(chatId, text, this.env, {
+      repo: repoName || "task-hub",
+      source: "governance-worker",
+      ...meta,
+    });
+    return { ok: true, repo: repoName || "task-hub", chat_id: chatId };
+  }
 }
