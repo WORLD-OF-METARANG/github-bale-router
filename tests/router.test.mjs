@@ -1,0 +1,98 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+const REQUIRED_39_REPOS = [
+  ".github", "admin-panel", "ai-mcp-server", "ai-npc-engine", "app-reactjs",
+  "assets-3d-models", "blockchain-abi", "ci-actions", "code-graph",
+  "contracts-citizen-levels", "contracts-sovereign-assets", "core-algorithms",
+  "core-microservices", "dao-governance", "defi-uniswap-liquidity",
+  "executive-specs", "faqhub-api", "faqhub-web", "geo-maps",
+  "github-bale-router", "i18n-engine", "map-api", "map-web", "metarang-media",
+  "repo-topology", "security-http3-api", "shared-contracts", "shared-sdk",
+  "shop-3d-api", "shop-3d-web", "sso-core", "sso-web", "task-hub",
+  "token-psc", "token-psd", "ui-ux", "web-nextjs", "world-3d-client",
+  "world-3d-server"
+];
+
+function createMemoryKV(seedObj) {
+  const store = new Map();
+  for (const [k, v] of Object.entries(seedObj)) {
+    store.set(k, typeof v === "string" ? v : JSON.stringify(v));
+  }
+  return {
+    async get(key) { return store.has(key) ? store.get(key) : null; },
+    async put(key, val) { store.set(key, String(val)); }
+  };
+}
+
+describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
+  const seed = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "kv-seed.json"), "utf8"));
+  const workerMod = await import("../worker.js");
+
+  it("maps 100% of all 39 active repositories in kv-seed.json with valid team_chat_id", () => {
+    assert.equal(REQUIRED_39_REPOS.length, 39);
+    for (const repo of REQUIRED_39_REPOS) {
+      const entry = seed[`repo:${repo}`];
+      assert.ok(entry, `Missing kv-seed.json entry for repo:${repo}`);
+      assert.ok(
+        /^\d{7,15}$/.test(String(entry.team_chat_id || "")),
+        `Invalid team_chat_id for repo:${repo}`
+      );
+    }
+    assert.equal(seed["repo:security-gate"]?.alias_of, "security-http3-api");
+  });
+
+  it("resolves direct repos and legacy aliases cleanly via resolveRepoConfig", async () => {
+    const kv = createMemoryKV(seed);
+    const env = { REPO_REGISTRY_KV: kv, FALLBACK_DEV_CHAT_ID: "11111111" };
+
+    const cg = await workerMod.resolveRepoConfig("code-graph", env);
+    assert.equal(cg.team_chat_id, "5436258085");
+
+    const legacy = await workerMod.resolveRepoConfig("security-gate", env);
+    assert.equal(legacy.team_chat_id, "5598386950");
+  });
+
+  it("dispatches sub-issue fan-out notifications via BaleRouterRPC.notifySubIssueFanout", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    try {
+      const env = {
+        REPO_REGISTRY_KV: createMemoryKV(seed),
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "11111111"
+      };
+      const rpc = new workerMod.BaleRouterRPC({}, env);
+      const res = await rpc.notifySubIssueFanout({
+        task_uid: "MR-INFRA-04-WORKER",
+        title: "[MR-INFRA-04-WORKER] Automated Sub-Issue Fan-Out",
+        fanout_mode: "SPLIT_PER_REPO",
+        hub_issue_url: "https://github.com/WORLD-OF-METARANG/task-hub/issues/20",
+        mirrored: [
+          { repo: "WORLD-OF-METARANG/github-bale-router", url: "https://github.com/WORLD-OF-METARANG/github-bale-router/issues/1" },
+          { repo: "code-graph", url: "https://github.com/WORLD-OF-METARANG/code-graph/issues/2" }
+        ]
+      });
+
+      assert.equal(res.ok, true);
+      assert.equal(res.mirrored_count, 2);
+      assert.equal(sent.length, 3);
+      assert.equal(sent[0].body.chat_id, workerMod.CENTRAL_CHANNELS.TASKS_AND_FEATURES);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});

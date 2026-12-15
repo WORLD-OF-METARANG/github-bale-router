@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 /**
  * ==============================================================================
- * WORLD-OF-METARANG — Unified GitHub-to-Bale Enterprise Router (v2.1.0)
+ * WORLD-OF-METARANG — Unified GitHub-to-Bale Enterprise Router (v2.2.0)
  * ==============================================================================
  * - Strict Organization Scope: WORLD-OF-METARANG only
  * - 3-Bot Load Distribution Pool (In-Memory Isolate + KV Cooldown + Backoff)
@@ -9,7 +9,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
  *   & detects affected modules in push commits)
  * - Dynamic Repository & Glossary Registry via Cloudflare KV (`REPO_REGISTRY_KV`)
  * - 2-Stage Pre-Masking + Post-Normalization Translation Engine
- *   (Gemini 2.5 Flash -> Workers AI @cf/meta/m2m100-1.2b, prevents "متاکریتیک")
+ *   (Gemini 3.8 Flash / 3.5 Flash-Lite -> Workers AI @cf/meta/m2m100-1.2b, prevents "متاکریتیک")
  * - Safe Plain-Text Bale Payload (no parse_mode: "Markdown" 400 errors, cleanSnippet,
  *   exact visual card templates & uid mentions)
  * - Emergency Kill-Switch Watcher on `ci-actions/configs/gate-status.json`
@@ -84,7 +84,7 @@ export default {
 
     // 3. GitHub Organization Webhook Endpoint
     if (request.method !== "POST") {
-      return jsonResponse({ status: "ok", service: "WORLD-OF-METARANG GitHub-to-Bale Router v2.1.0" }, 200);
+      return jsonResponse({ status: "ok", service: "WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0" }, 200);
     }
 
     const eventType = request.headers.get("X-GitHub-Event") || "";
@@ -325,9 +325,14 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     const milestone = issue.milestone?.title || "تعیین نشده";
     const typeName = (issue.type?.name || "").toLowerCase();
 
+    const hasHubMeta = issueBody.includes("METARANG-HUB-META");
+    const isSubIssueMirror = hasHubMeta && issueBody.includes("parent_hub_issue");
     const isTaskOrFeature =
+      hasHubMeta ||
       ["task", "feature", "enhancement"].includes(typeName) ||
-      labelNames.some((l) => ["task", "feature", "enhancement", "تسک", "قابلیت"].includes(l));
+      labelNames.some((l) =>
+        ["task", "feature", "enhancement", "تسک", "قابلیت", "track:open-source", "stage:dispatched"].includes(l)
+      );
 
     const securityKeywords = ["security", "vulnerability", "cve", "امنیت"];
     const isSecurityIssue =
@@ -408,6 +413,7 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     if (["opened", "closed", "reopened"].includes(action)) {
       if (!(teamChatId === CENTRAL_CHANNELS.SECURITY_AND_GATE && routeToCentralSecurity)) {
         const specialBadges = [];
+        if (isSubIssueMirror) specialBadges.push("🔗 ساب‌ایشوی همگام با مرکز فرماندهی (Task Hub)");
         if (labelNames.includes("false-positive")) specialBadges.push("⚖️ False-Positive Audit");
         if (labelNames.includes("ai-quota-exhausted") || issueBody.includes("429")) {
           specialBadges.push("🪫 اتمام سهمیه AI (HTTP 429)");
@@ -955,25 +961,29 @@ async function translateTitle(title, env) {
 
   let rawTranslated = "";
 
-  // Primary: Gemini 2.5 Flash
+  // Primary & Secondary Gemini Chain: gemini-3.8-flash -> gemini-3.5-flash-lite
   if (env.GEMINI_API_KEY) {
-    try {
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${env.GEMINI_API_KEY}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: `${systemPrompt}\n\nTitle: ${maskedText}` }] }],
-            generationConfig: { temperature: 0.1, maxOutputTokens: 150 }
-          })
+    const geminiModels = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
+    for (const modelName of geminiModels) {
+      if (rawTranslated) break;
+      try {
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${env.GEMINI_API_KEY}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: `${systemPrompt}\n\nTitle: ${maskedText}` }] }],
+              generationConfig: { temperature: 0.1, maxOutputTokens: 150 }
+            })
+          }
+        );
+        if (resp.ok) {
+          const data = await resp.json();
+          rawTranslated = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
         }
-      );
-      if (resp.ok) {
-        const data = await resp.json();
-        rawTranslated = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
-      }
-    } catch {}
+      } catch {}
+    }
   }
 
   // Fallback: Cloudflare Workers AI (@cf/meta/m2m100-1.2b)
@@ -1016,7 +1026,10 @@ async function handleKillSwitchBanner(env, timeFa, pusherName, compareUrl, queue
     const res = await fetch(rawUrl);
     if (!res.ok) return;
     const statusJson = await res.json();
-    const enabled = statusJson.gate_enabled !== false;
+    const enabled =
+      statusJson.gate_enabled !== false &&
+      statusJson.zero_override !== false &&
+      statusJson.allow_bypass !== true;
     const reason = statusJson.reason || "بدون توضیح";
 
     const banner = enabled
@@ -1148,7 +1161,7 @@ async function handleTestRequest(url, env) {
 
   const status = {
     ok: true,
-    version: "2.1.0",
+    version: "2.2.0",
     org: ALLOWED_ORG,
     kv_connected: Boolean(env.REPO_REGISTRY_KV),
     ai_binding_connected: Boolean(env.AI),
@@ -1165,7 +1178,7 @@ async function handleTestRequest(url, env) {
   if (chatId) {
     const botIdx = botParam ? Math.min(Math.max(parseInt(botParam, 10) - 1, 0), 2) : null;
     const testMsg = [
-      `🧪 تست سلامت روتر متمرکز WORLD-OF-METARANG (v2.1.0)`,
+      `🧪 تست سلامت روتر متمرکز WORLD-OF-METARANG (v2.2.0)`,
       `━━━━━━━━━━━━━━━━━━━━`,
       `🤖 ربات آزمایشی: ${botIdx !== null ? `ربات شماره ${botIdx + 1}` : "انتخاب هوشمند از استخر ۳ رباته"}`,
       `🎯 شناسه گروه: ${chatId}`,
@@ -1266,13 +1279,82 @@ function jsonResponse(obj, status = 200) {
 // ==============================================================================
 export class BaleRouterRPC extends WorkerEntrypoint {
   async notifyRepo(repoName, text, meta = {}) {
-    const cfg = await resolveRepoConfig(repoName || "task-hub", this.env);
+    const cleanRepo = String(repoName || "task-hub").replace(/^WORLD-OF-METARANG\//i, "").trim();
+    const cfg = await resolveRepoConfig(cleanRepo || "task-hub", this.env);
     const chatId = cfg.team_chat_id || this.env.FALLBACK_DEV_CHAT_ID;
     await sendWithThreeBotPool(chatId, text, this.env, {
-      repo: repoName || "task-hub",
-      source: "governance-worker",
+      repoName: cleanRepo || "task-hub",
+      eventType: meta.event || "governance_rpc",
+      deliveryId: meta.task_uid || "rpc",
       ...meta,
     });
-    return { ok: true, repo: repoName || "task-hub", chat_id: chatId };
+    return { ok: true, repo: cleanRepo || "task-hub", chat_id: chatId };
+  }
+
+  async notifySubIssueFanout(payload = {}) {
+    const taskUid = payload.task_uid || "UNKNOWN-TASK";
+    const title = cleanSnippet(payload.title || taskUid, 220);
+    const hubIssueUrl = payload.hub_issue_url || "";
+    const fanoutMode = payload.fanout_mode || "SPLIT_PER_REPO";
+    const items = Array.isArray(payload.mirrored) ? payload.mirrored : [];
+    const timeFa = formatJalaliDateTime(new Date());
+
+    // 1. Summary Card to Central Tasks & Features Channel
+    const summaryLines = [
+      `🚀 توزیع خودکار ساب‌ایشوها از مرکز فرماندهی | ${taskUid}`,
+      `━━━━━━━━━━━━━━━━━━━━`,
+      `📌 عنوان تسک: ${title}`,
+      `🧭 حالت توزیع: ${fanoutMode} (${items.length} مخزن مقصد)`,
+      `🔗 ایشوی مادر در task-hub: ${hubIssueUrl}`,
+      `🕒 زمان توزیع: ${timeFa}`
+    ];
+    if (items.length > 0 && items.length <= 10) {
+      summaryLines.push(`📦 ساب‌ایشوهای ایجادشده:`);
+      for (const it of items) {
+        summaryLines.push(`▫️ ${it.repo}: ${it.url}`);
+      }
+    }
+    await sendWithThreeBotPool(CENTRAL_CHANNELS.TASKS_AND_FEATURES, summaryLines.join("\n"), this.env, {
+      repoName: "task-hub",
+      eventType: "sub_issue_fanout_central",
+      deliveryId: taskUid
+    });
+
+    // 2. Targeted Delivery to Distinct Working Group Chats (Deduplicated by chat_id)
+    const byChat = new Map();
+    for (const it of items) {
+      const cleanRepo = String(it.repo || "").replace(/^WORLD-OF-METARANG\//i, "").trim();
+      if (!cleanRepo) continue;
+      const cfg = await resolveRepoConfig(cleanRepo, this.env);
+      const cid = String(cfg.team_chat_id || this.env.FALLBACK_DEV_CHAT_ID).trim();
+      if (!byChat.has(cid)) {
+        byChat.set(cid, { projectTitleFa: cfg.project_title_fa || cleanRepo, entries: [] });
+      }
+      byChat.get(cid).entries.push({ repo: cleanRepo, url: it.url });
+    }
+
+    const deliveredChats = [];
+    for (const [cid, group] of byChat.entries()) {
+      const card = [
+        `📋 ساب‌ایشوی اجرایی جدید از مرکز فرماندهی (${group.projectTitleFa})`,
+        `━━━━━━━━━━━━━━━━━━━━`,
+        `🆔 شناسه تسک: ${taskUid}`,
+        `📌 عنوان: ${title}`,
+        ...group.entries.map((e) => `🔗 مخزن ${e.repo}: ${e.url}`),
+        `🏛 ایشوی مادر (مرجع امتیاز و رزومه): ${hubIssueUrl}`,
+        `🕒 زمان: ${timeFa}`
+      ].join("\n");
+
+      await sendWithThreeBotPool(cid, card, this.env, {
+        repoName: group.entries[0]?.repo || "task-hub",
+        eventType: "sub_issue_fanout_team",
+        deliveryId: taskUid
+      });
+      deliveredChats.push(cid);
+    }
+
+    return { ok: true, task_uid: taskUid, mirrored_count: items.length, notified_chats: deliveredChats };
   }
 }
+
+export { resolveRepoConfig, translateTitle, cleanSnippet, verifyGitHubSignature, CENTRAL_CHANNELS };
