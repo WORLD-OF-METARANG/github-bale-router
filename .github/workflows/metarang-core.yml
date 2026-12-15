@@ -32,7 +32,7 @@ jobs:
 
   ai-spec-gate:
     if: github.event_name == 'pull_request'
-    needs: [governance]
+    needs: [governance, security-gate]
     uses: WORLD-OF-METARANG/ci-actions/.github/workflows/reusable-ai-spec-gate.yml@v2
     with:
       is_hub_tracked: ${{ needs.governance.outputs.is_hub_tracked }}

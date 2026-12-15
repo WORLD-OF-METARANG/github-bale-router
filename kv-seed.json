@@ -6,10 +6,9 @@
     "enable_translation": true
   },
   "repo:security-gate": {
-    "team_chat_id": "5598386950",
-    "project_title_fa": "دروازه امنیتی متارنگ (آرشیوشده)",
-    "project_title_en": "MetaRang Security Gate (Archived)",
-    "enable_translation": true
+    "alias_of": "security-http3-api",
+    "project_title_fa": "دروازه امنیتی متارنگ (آرشیوشده - تغییرمسیر به security-http3-api)",
+    "project_title_en": "MetaRang Security Gate (Archived Alias)"
   },
   "repo:security-http3-api": {
     "team_chat_id": "5598386950",
@@ -229,6 +228,42 @@
     "team_chat_id": "5598386950",
     "project_title_fa": "موتور مرکزی CI/CD و دروازه امنیتی متارنگ",
     "project_title_en": "MetaRang Unified CI/CD & Security Engine",
+    "enable_translation": true
+  },
+  "repo:repo-topology": {
+    "team_chat_id": "5906419774",
+    "project_title_fa": "توپولوژی معماری و شناسنامه ۳۹ مخزن متارنگ",
+    "project_title_en": "MetaRang 39-Repo Architecture Topology",
+    "enable_translation": true
+  },
+  "repo:core-algorithms": {
+    "team_chat_id": "5703121948",
+    "project_title_fa": "الگوریتم‌های ریاضی و مشخصات علمی هسته متارنگ",
+    "project_title_en": "MetaRang Core Mathematical & Algorithmic Specs",
+    "enable_translation": true
+  },
+  "repo:code-graph": {
+    "team_chat_id": "5436258085",
+    "project_title_fa": "گراف دانش کدبیس و تحلیل وابستگی هوش مصنوعی متارنگ",
+    "project_title_en": "MetaRang AI Codebase Intelligence Graph",
+    "enable_translation": true
+  },
+  "repo:shared-contracts": {
+    "team_chat_id": "5703121948",
+    "project_title_fa": "قراردادهای واسط میان‌مخزنی متارنگ (Proto/OpenAPI/ABI)",
+    "project_title_en": "MetaRang Cross-Repo Shared Contracts",
+    "enable_translation": true
+  },
+  "repo:shared-sdk": {
+    "team_chat_id": "5619503559",
+    "project_title_fa": "کیت توسعه نرم‌افزاری مشترک کلاینت و سرور متارنگ (Shared SDK)",
+    "project_title_en": "MetaRang Shared Runtime Client/Server SDK",
+    "enable_translation": true
+  },
+  "repo:executive-specs": {
+    "team_chat_id": "5906419774",
+    "project_title_fa": "اسناد معماری کلان و RFCهای اجرایی متارنگ",
+    "project_title_en": "MetaRang Executive Architecture RFCs",
     "enable_translation": true
   }
 }

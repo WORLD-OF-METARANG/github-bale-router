@@ -45,8 +45,8 @@ if [ -z "$WORKER_URL" ]; then
   read -rp "Enter your deployed Worker URL (e.g. https://metarang-github-bale-router.xxx.workers.dev): " WORKER_URL
 fi
 
-# 5. Bulk Upload 40 KV Entries (32 Repos + 7 Aliases + Translation Glossary)
-echo "[5/5] Syncing kv-seed.json (40 entries) to REPO_REGISTRY_KV..."
+# 5. Bulk Upload 41 KV Entries (39 Active Repos + 1 Legacy Alias + Translation Glossary)
+echo "[5/5] Syncing kv-seed.json (41 entries) to REPO_REGISTRY_KV..."
 read -rsp "Enter ADMIN_API_SECRET to authorize KV sync: " ADMIN_SECRET
 echo ""
 

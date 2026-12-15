@@ -1,0 +1,9 @@
+{
+  "name": "metarang-github-bale-router",
+  "version": "2.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --import ./tests/cf-loader.mjs --test tests/router.test.mjs"
+  }
+}
