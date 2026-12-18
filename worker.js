@@ -841,17 +841,17 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
             ? "🔥 ویژه (اقدام اولویت‌دار رسانه)"
             : "📌 استاندارد (تقویم محتوایی)";
           const channelGuides = {
-            "task-deliveries": "LinkedIn (معرفی دستاورد متخصص) ، Medium / Substack ، پرتال خبری metarang.com ، دانشگاه متاورس",
-            "news": "Instagram (پست/استوری) ، YouTube ، LinkedIn ، پرتال خبری metarang.com",
-            "features": "YouTube (ویدیوی معرفی قابلیت) ، Instagram ، LinkedIn ، پرتال خبری metarang.com ، دانشگاه متاورس",
-            "algorithms": "دانشگاه متاورس (مقاله علمی) ، Medium & Substack ، LinkedIn ، پرتال متارنگ",
-            "articles": "دانشگاه متاورس (مقاله مرجع) ، Medium & Substack ، LinkedIn ، پرتال متارنگ",
-            "executive-docs": "دانشگاه متاورس (سند معماری) ، LinkedIn ، Medium & Substack ، پرتال متارنگ",
-            "technologies": "دانشگاه متاورس ، YouTube (معرفی پشته فنی) ، LinkedIn ، Medium",
-            "tutorials-guides": "دانشگاه متاورس (درس‌نامه آموزشی) ، YouTube (ویدیوی آموزشی) ، Medium & Substack ، LinkedIn",
-            "stability-bottlenecks": "دانشگاه متاورس ، LinkedIn & Medium (گزارش مهندسی مقیاس‌پذیری) ، پرتال متارنگ",
-            "service-announcements": "LinkedIn ، پرتال رسمی metarang.com ، کانال اطلاع‌رسانی",
-            "tasks": "LinkedIn (فراخوان جذب مشارکت‌کننده متن‌باز) ، پرتال متارنگ ، دانشگاه متاورس",
+            "task-deliveries": "LinkedIn (معرفی دستاورد متخصص) ، Medium / Substack ، پرتال خبری metarang.com ، دانشگاه متاورس و YouTube",
+            "news": "Instagram (پست/استوری) ، YouTube ، LinkedIn ، پرتال خبری metarang.com و دانشگاه متاورس",
+            "features": "YouTube (ویدیوی معرفی قابلیت) ، دانشگاه متاورس ، Instagram ، LinkedIn و پرتال خبری metarang.com",
+            "algorithms": "دانشگاه متاورس (مقاله علمی) ، YouTube (تحلیل الگوریتم) ، Medium & Substack ، LinkedIn و پرتال متارنگ",
+            "articles": "دانشگاه متاورس (مقاله مرجع) ، YouTube ، Medium & Substack ، LinkedIn و پرتال متارنگ",
+            "executive-docs": "دانشگاه متاورس (سند معماری کلان) ، YouTube (ارائه مدیریتی) ، LinkedIn ، Medium & Substack و پرتال متارنگ",
+            "technologies": "دانشگاه متاورس (معماری فناوری) ، YouTube (معرفی پشته فنی) ، LinkedIn و Medium",
+            "tutorials-guides": "دانشگاه متاورس (درس‌نامه آموزشی) ، YouTube (ویدیوی آموزشی) ، Medium & Substack و LinkedIn",
+            "stability-bottlenecks": "دانشگاه متاورس ، YouTube ، LinkedIn & Medium (گزارش مهندسی مقیاس‌پذیری) و پرتال متارنگ",
+            "service-announcements": "LinkedIn ، پرتال رسمی metarang.com ، دانشگاه متاورس و YouTube",
+            "tasks": "LinkedIn (فراخوان جذب مشارکت‌کننده متن‌باز) ، دانشگاه متاورس و پرتال متارنگ",
             "bugs": "گزارش شفافیت فنی در پرتال توسعه‌دهندگان و دانشگاه متاورس"
           };
           const recommendedChannels = channelGuides[catSlug] || "LinkedIn ، Medium / Substack ، Instagram ، پرتال metarang.com ، YouTube ، دانشگاه متاورس";

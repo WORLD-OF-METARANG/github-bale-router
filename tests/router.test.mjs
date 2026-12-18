@@ -215,4 +215,52 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     }
   });
 
+
+  it("recommends Metaverse University and YouTube in channelGuides across tutorials-guides, articles, algorithms, executive-docs, and technologies", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    try {
+      const env = {
+        REPO_REGISTRY_KV: createMemoryKV(seed),
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "11111111"
+      };
+      for (const [idx, catSlug] of ["tutorials-guides", "articles", "algorithms", "executive-docs", "technologies"].entries()) {
+        const ctx = { promises: [], waitUntil(p) { this.promises.push(p); } };
+        await workerMod.default.fetch(new Request("https://router.metarang.com/", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-GitHub-Event": "discussion", "X-GitHub-Delivery": `d-mat-${idx}` },
+          body: JSON.stringify({
+            action: "created",
+            repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+            sender: { login: "hosseinqadiri", type: "User" },
+            discussion: {
+              number: 200 + idx,
+              title: `[TEST] ${catSlug}`,
+              html_url: `https://github.com/WORLD-OF-METARANG/metarang-media/discussions/${200 + idx}`,
+              category: { slug: catSlug, name: catSlug },
+              body: `<!-- METARANG-SHEET-ROW: 26 -->\nSample body`
+            }
+          })
+        }), env, ctx);
+        await Promise.all(ctx.promises);
+      }
+      assert.equal(sent.length, 5);
+      for (const s of sent) {
+        assert.ok(s.body.text.includes("یوتیوب در T26"));
+        assert.ok(s.body.text.includes("دانشگاه متاورس در U26"));
+        assert.ok(s.body.text.includes("دانشگاه متاورس"));
+        assert.ok(s.body.text.includes("YouTube"));
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
 });

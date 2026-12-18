@@ -1,8 +1,12 @@
 # MR-INFRA-15-BALE-22COL — 22-Column Central Sheet Coordinates (`P..U`: YouTube & Metaverse University)
 
-## English Summary
-- **Repository:** `WORLD-OF-METARANG/github-bale-router`
-- **Deliverables:** Updated `EVENT 11` (`worker.js`) so every Bale Media Brief specifies all 6 editable media syndication cells (`P` LinkedIn, `Q` Medium/Substack, `R` Instagram, `S` Portal News, `T` YouTube, and `U` Metaverse University) and recommends YouTube & Metaverse University across academic/tutorial/engineering categories. Verified in `tests/router.test.mjs`.
+## Fulfilled Mandatory Deliverables & Acceptance Criteria
+1. **6-Column Write-Back Coordinates (`P..U`) in `EVENT 11` (`worker.js`):**
+   - Updated both coordinate and fallback lines to display all 6 content team syndication columns: `لینکدین در P${sheetRow} | مدیوم/ساب‌استک در Q${sheetRow} | اینستاگرام در R${sheetRow} | پرتال سایت در S${sheetRow} | یوتیوب در T${sheetRow} | دانشگاه متاورس در U${sheetRow}`.
+2. **Channel Recommendation Matrix (`channelGuides` in `worker.js`):**
+   - Explicitly added `دانشگاه متاورس` and `YouTube` across `tutorials-guides`, `articles`, `algorithms`, `executive-docs`, `technologies`, `features`, `news`, `stability-bottlenecks`, `service-announcements`, and `task-deliveries`.
+3. **Unit Verification (`tests/router.test.mjs`):**
+   - Verified `یوتیوب در T26`, `دانشگاه متاورس در U26`, and category recommendation coverage across all target categories via `npm test`.
 
 ## خلاصه فارسی
-پیام بسته خبری ربات گروه رسانه به ساختار ۲۲ ستونی شیت مرکزی ارتقا یافت تا آدرس دقیق سلول‌های `T` (یوتیوب) و `U` (دانشگاه متاورس) در کنار سلول‌های `P` تا `S` در تمامی پیام‌های ارسالی درج و تست گردد.
+تمامی معیارهای الزامی تسک شامل درج سلول‌های `T` (یوتیوب) و `U` (دانشگاه متاورس) در کنار `P` تا `S` و پوشش کامل دانشگاه متاورس و یوتیوب در ماتریس کانال‌های پیشنهادی دسته‌های آموزشی، مقالات، الگوریتم‌ها، اسناد کلان و فناوری‌ها همراه با تست واحد تکمیل شد.
