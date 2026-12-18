@@ -154,4 +154,63 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     }
   });
 
+
+  it("includes exact Central Google Sheet title, Discussions_Queue tab, row number, and K/L/M/N/O + P/Q/R/S cell coordinates in Media Briefs", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    try {
+      const env = {
+        REPO_REGISTRY_KV: createMemoryKV(seed),
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "11111111"
+      };
+      const payloadObj = {
+        action: "edited",
+        repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri", type: "User" },
+        discussion: {
+          number: 30,
+          title: "[TASK DELIVERY] MR-INFRA-01-HUB: Verified Task Completion",
+          html_url: "https://github.com/WORLD-OF-METARANG/metarang-media/discussions/30",
+          category: { slug: "task-deliveries", name: "Task Deliveries" },
+          body: [
+            "<!-- METARANG-CANONICAL-DISC-ID: DELIVERY:MR-INFRA-01-HUB -->",
+            "<!-- METARANG-SHEET-ROW: 26 -->",
+            "<!-- METARANG-MEDIA-BROADCAST-STAMP: TEST-COORDS-V2 -->",
+            "**Total Analytical Depth:** `1424` pure prose words",
+            "WORLD-OF-METARANG/task-hub | Citizen: HM-2000001 | +1736.0 XP | ON-TIME",
+            "### ۱. زمینه معماری",
+            "استقرار هسته مرکزی حاکمیت تسک‌ها در سازمان متارنگ."
+          ].join("\n")
+        }
+      };
+
+      const ctx1 = { promises: [], waitUntil(p) { this.promises.push(p); } };
+      await workerMod.default.fetch(new Request("https://router.metarang.com/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-GitHub-Event": "discussion", "X-GitHub-Delivery": "d-coord-1" },
+        body: JSON.stringify(payloadObj)
+      }), env, ctx1);
+      await Promise.all(ctx1.promises);
+      assert.equal(sent.length, 1);
+      const msgText = sent[0].body.text;
+      assert.ok(msgText.includes("WORLD-OF-METARANG — Task Hub V2 (Master Registry & Issues Queue)"));
+      assert.ok(msgText.includes("Discussions_Queue"));
+      assert.ok(msgText.includes("سطر 26"));
+      assert.ok(msgText.includes("M26"));
+      assert.ok(msgText.includes("N26"));
+      assert.ok(msgText.includes("P26"));
+      assert.ok(msgText.includes("S26"));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
 });

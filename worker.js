@@ -757,44 +757,165 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
   }
 
   // ----------------------------------------------------------------------------
-  // EVENT 11: OFFICIAL DISCUSSION PUBLISHED -> ACTIONABLE MEDIA BRIEF FOR CONTENT TEAM
+  // EVENT 11: OFFICIAL DISCUSSION -> MEDIA BRIEF WITH CENTRAL SHEET ROW & CELL COORDINATES
   // ----------------------------------------------------------------------------
-  else if (eventType === "discussion" && payload.action === "created") {
+  else if (eventType === "discussion") {
+    const action = payload.action || "";
     const disc = payload.discussion || {};
-    const catSlug = disc.category?.slug || "general";
-    const catName = disc.category?.name || catSlug;
-    if (!["active-media-status", "specialist-rankings"].includes(catSlug)) {
-      const discTitle = cleanSnippet(disc.title || "دیسکاشن جدید متارنگ", 260);
-      const discUrl = disc.html_url || `${repoUrl}/discussions/${disc.number || ""}`;
-      const bodyText = String(disc.body || "");
+    const bodyText = String(disc.body || "");
+    const stampMatch = bodyText.match(/<!--\s*METARANG-MEDIA-BROADCAST-STAMP:\s*([A-Za-z0-9._-]+)\s*-->/);
+    const broadcastStamp = stampMatch ? stampMatch[1] : "";
+    const isOwnerStampedReplay =
+      action === "edited" &&
+      String(sender.login || "").toLowerCase() === "hosseinqadiri" &&
+      Boolean(broadcastStamp);
 
-      const citizenMatch = bodyText.match(/HM-\d{7}/);
-      const xpMatch = bodyText.match(/([0-9][0-9,.]*)\s*XP/i);
-      const slaOnTime = /ON[-_ ]TIME|بدون تأخیر/i.test(bodyText);
-      const slaDelayed = /DELAYED|با تأخیر/i.test(bodyText);
-      const slaLabel = slaOnTime ? "✅ بدون تأخیر (On-Time SLA)" : (slaDelayed ? "⚠️ با تأخیر (Delayed)" : "📋 ثبت استاندارد");
+    if (action === "created" || isOwnerStampedReplay) {
+      const catSlug = disc.category?.slug || "general";
+      const catName = disc.category?.name || catSlug;
+      if (!["active-media-status", "specialist-rankings"].includes(catSlug)) {
+        const kvDedupKey = broadcastStamp
+          ? `media_brief_sent:${disc.number}:${broadcastStamp}`
+          : `media_brief_created:${disc.number}`;
+        let alreadyDispatched = false;
+        if (env.REPO_REGISTRY_KV) {
+          try {
+            alreadyDispatched = (await env.REPO_REGISTRY_KV.get(kvDedupKey)) === "1";
+          } catch {}
+        }
 
-      const briefLines = [
-        `📣🎬 بسته خبری آماده بازنشر در رسانه‌ها (Media Brief)`,
-        `━━━━━━━━━━━━━━━━━━━━`,
-        `📂 دسته‌بندی: ${catName} (${catSlug})`,
-        `📌 عنوان رسمی: ${discTitle}`
-      ];
-      if (citizenMatch || xpMatch) {
-        briefLines.push(
-          `👨‍💻 شناسه متخصص: ${citizenMatch ? citizenMatch[0] : "تیم توسعه متارنگ"} | 🏆 امتیاز: ${xpMatch ? xpMatch[0] : "ثبت در دفترکل"}`,
-          `⏱ وضعیت تحویل: ${slaLabel}`
-        );
+        if (!alreadyDispatched) {
+          if (env.REPO_REGISTRY_KV) {
+            try {
+              await env.REPO_REGISTRY_KV.put(kvDedupKey, "1", { expirationTtl: 604800 });
+            } catch {}
+          }
+
+          const discNum = disc.number || "";
+          const discTitle = cleanSnippet(disc.title || "دیسکاشن رسمی متارنگ", 250);
+          const orgDiscUrl = discNum
+            ? `https://github.com/orgs/WORLD-OF-METARANG/discussions/${discNum}`
+            : (disc.html_url || `${repoUrl}/discussions`);
+
+          const canMatch = bodyText.match(/<!--\s*METARANG-CANONICAL-DISC-ID:\s*([^\s>]+)\s*-->/);
+          let canonicalId = canMatch ? canMatch[1].trim() : `DISC-${discNum}`;
+          const rowTagMatch = bodyText.match(/<!--\s*METARANG-SHEET-ROW:\s*(\d+)\s*-->/);
+          let sheetRow = rowTagMatch ? Number(rowTagMatch[1]) : 0;
+
+          const targetRepoMatch = bodyText.match(/WORLD-OF-METARANG\/([a-z0-9.-]+)/i);
+          const targetRepoSlug = targetRepoMatch ? targetRepoMatch[1] : repoName;
+
+          if (!sheetRow) {
+            try {
+              const qResp = await fetch("https://raw.githubusercontent.com/WORLD-OF-METARANG/task-hub/main/ledger/discussions-publication-queue.json");
+              if (qResp.ok) {
+                const qJson = await qResp.json();
+                const qItems = Array.isArray(qJson.items) ? qJson.items : [];
+                const idx = qItems.findIndex(
+                  (it) =>
+                    (discNum && Number(it.discussionNumber) === Number(discNum)) ||
+                    (canonicalId && it.canonicalId === canonicalId)
+                );
+                if (idx >= 0) {
+                  sheetRow = Number(qItems[idx].sheetRow || idx + 2);
+                  if (!canMatch && qItems[idx].canonicalId) canonicalId = qItems[idx].canonicalId;
+                }
+              }
+            } catch {}
+          }
+
+          const centralSheetName = "WORLD-OF-METARANG — Task Hub V2 (Master Registry & Issues Queue)";
+          const centralTabName = "Discussions_Queue";
+          const rowCoordText = sheetRow > 1
+            ? `سطر ${sheetRow} (کد رهگیری سلول A${sheetRow}: ${canonicalId})`
+            : `کد رهگیری ستون A: ${canonicalId} (همگام‌سازی خودکار ۱۰ دقیقه‌ای)`;
+          const readCellsText = sheetRow > 1
+            ? `عنوان EN/FA در K${sheetRow} و L${sheetRow} | متن کامل انگلیسی در M${sheetRow} | متن کامل فارسی در N${sheetRow} | لینک مرجع کد در O${sheetRow}`
+            : `ستون‌های K و L (عناوین) | ستون M (متن کامل انگلیسی) | ستون N (متن کامل فارسی) | ستون O (لینک مرجع کد)`;
+          const writeCellsText = sheetRow > 1
+            ? `لینکدین در P${sheetRow} | مدیوم/ساب‌استک در Q${sheetRow} | اینستاگرام در R${sheetRow} | پرتال سایت در S${sheetRow}`
+            : `ستون P (لینکدین) | ستون Q (مدیوم/ساب‌استک) | ستون R (اینستاگرام) | ستون S (پرتال سایت)`;
+
+          const highPriorityCats = ["task-deliveries", "news", "features", "stability-bottlenecks", "service-announcements"];
+          const priorityBadge = highPriorityCats.includes(catSlug)
+            ? "🔥 ویژه (اقدام اولویت‌دار رسانه)"
+            : "📌 استاندارد (تقویم محتوایی)";
+          const channelGuides = {
+            "task-deliveries": "LinkedIn (معرفی دستاورد و امتیاز متخصص) ، Medium / Substack ، پرتال خبری metarang.com",
+            "news": "Instagram (پست/استوری) ، LinkedIn ، پرتال خبری metarang.com ، Substack",
+            "features": "Instagram (معرفی قابلیت) ، LinkedIn ، Medium ، پرتال خبری metarang.com",
+            "algorithms": "Medium & Substack (مقاله عمیق فنی) ، LinkedIn ، پرتال متارنگ",
+            "executive-docs": "LinkedIn (معماری سازمانی) ، Medium & Substack ، پرتال متارنگ",
+            "technologies": "LinkedIn (معرفی پشته فنی متن‌باز) ، Medium ، پرتال متارنگ",
+            "tutorials-guides": "Medium & Substack (آموزش توسعه‌دهندگان) ، LinkedIn ، پرتال متارنگ",
+            "stability-bottlenecks": "LinkedIn & Medium (گزارش پایداری و مهندسی مقیاس‌پذیری) ، پرتال متارنگ",
+            "service-announcements": "LinkedIn ، پرتال رسمی metarang.com ، کانال اطلاع‌رسانی",
+            "tasks": "LinkedIn (فراخوان جذب مشارکت‌کننده متن‌باز) ، پرتال متارنگ",
+            "bugs": "گزارش شفافیت فنی در پرتال توسعه‌دهندگان و LinkedIn (در صورت اهمیت امنیتی)"
+          };
+          const recommendedChannels = channelGuides[catSlug] || "LinkedIn ، Medium / Substack ، Instagram ، پرتال خبری metarang.com";
+          const safeCatTag = catSlug.replace(/[^a-zA-Z0-9]/g, "_");
+          const safeRepoTag = targetRepoSlug.replace(/[^a-zA-Z0-9]/g, "_");
+          const hashtags = `#MetaRang #WORLD_OF_METARANG #OpenSource #${safeCatTag} #${safeRepoTag}`;
+
+          const citizenMatch = bodyText.match(/HM-\d{7}/);
+          const xpMatch = bodyText.match(/\+?([0-9][0-9,.]*)\s*XP/i);
+          const wordsMatch = bodyText.match(/Total Analytical Depth:\*\*\s*`?(\d+)`?\s*pure prose words/i);
+          const slaOnTime = /ON[-_ ]TIME|بدون تأخیر/i.test(bodyText);
+          const slaDelayed = /DELAYED|با تأخیر/i.test(bodyText);
+          const slaLabel = slaOnTime
+            ? "✅ بدون تأخیر (On-Time SLA)"
+            : (slaDelayed ? "⚠️ با تأخیر (Delayed)" : "📋 ثبت استاندارد در دفترکل");
+
+          let faExcerpt = "";
+          const faSecMatch = bodyText.match(/###\s*۱\.[^\n]*\n+([^\n#]+)/);
+          if (faSecMatch && faSecMatch[1]) {
+            faExcerpt = cleanSnippet(faSecMatch[1].replace(/[*_`]/g, ""), 360);
+          }
+
+          const briefLines = [
+            `📣🎬 بسته خبری آماده بازنشر در رسانه‌ها | دیسکاشن #${discNum}`,
+            `━━━━━━━━━━━━━━━━━━━━`,
+            `📂 دسته‌بندی: ${catName} (${catSlug}) | ⚡ اولویت: ${priorityBadge}`,
+            `📌 عنوان: ${discTitle}`,
+          ];
+          if (wordsMatch) {
+            const totW = Number(wordsMatch[1]);
+            const readM = Math.max(4, Math.round(totW / 190));
+            briefLines.push(`📖 عمق محتوای دوزبانه: ${totW} کلمه تحلیلی (~${readM} دقیقه مطالعه کامل)`);
+          }
+          if (citizenMatch || xpMatch) {
+            briefLines.push(
+              `👨‍💻 متخصص: ${citizenMatch ? citizenMatch[0] : "تیم توسعه متارنگ"} | 🏆 امتیاز: ${xpMatch ? xpMatch[1] + " XP" : "ثبت در دفترکل"}`,
+              `⏱ وضعیت تحویل: ${slaLabel}`
+            );
+          }
+          briefLines.push(
+            `━━━━━━━━━━━━━━━━━━━━`,
+            `📊 موقعیت دقیق برداشت و ثبت در گوگل شیت مرکزی:`,
+            `🗂 نام شیت: ${centralSheetName}`,
+            `📑 نام تب (کاربرگ): ${centralTabName}`,
+            `📍 شماره سطر: ${rowCoordText}`,
+            `📥 سلول‌های برداشت محتوا: ${readCellsText}`,
+            `📤 سلول‌های ثبت لینک بازنشر: ${writeCellsText}`
+          );
+          if (env.CENTRAL_SHEET_URL) {
+            briefLines.push(`🔗 دسترسی به شیت مرکزی: ${env.CENTRAL_SHEET_URL}`);
+          }
+          briefLines.push(`━━━━━━━━━━━━━━━━━━━━`);
+          if (faExcerpt) {
+            briefLines.push(`📝 چکیده واقعه برای تیم محتوا:`, faExcerpt, ``);
+          }
+          briefLines.push(
+            `📡 کانال‌های پیشنهادی بازنشر: ${recommendedChannels}`,
+            `🏷 هشتگ‌های پیشنهادی: ${hashtags}`,
+            `🕒 زمان مخابره: ${timeFa}`,
+            `🔗 لینک مستقیم دیسکاشن در صفحه اصلی سازمان (FA/EN + JSON-LD):`,
+            orgDiscUrl
+          );
+          queueMessage(teamChatId, briefLines.join("\n"));
+        }
       }
-      briefLines.push(
-        `🕒 زمان انتشار: ${timeFa}`,
-        `🔗 لینک مستقیم دیسکاشن دوزبانه (FA/EN + SEO Schema):`,
-        discUrl,
-        `━━━━━━━━━━━━━━━━━━━━`,
-        `🎯 اقدام تیم تولید محتوا و رسانه:`,
-        `لطفا محتوای دوزبانه این دستاورد را برای بازنشر تخصصی در کانال‌های رسمی (لینکدین، مدیوم، ساب‌استک، اینستاگرام و پرتال خبری متارنگ) برنامه‌ریزی و لینک انتشار را در شیت رسانه ثبت نمایید.`
-      );
-      queueMessage(teamChatId, briefLines.join("\n"));
     }
   }
 
