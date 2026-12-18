@@ -208,6 +208,8 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
       assert.ok(msgText.includes("N26"));
       assert.ok(msgText.includes("P26"));
       assert.ok(msgText.includes("S26"));
+      assert.ok(msgText.includes("یوتیوب در T26"));
+      assert.ok(msgText.includes("دانشگاه متاورس در U26"));
     } finally {
       globalThis.fetch = origFetch;
     }

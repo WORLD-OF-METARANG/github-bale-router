@@ -833,27 +833,28 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
             ? `عنوان EN/FA در K${sheetRow} و L${sheetRow} | متن کامل انگلیسی در M${sheetRow} | متن کامل فارسی در N${sheetRow} | لینک مرجع کد در O${sheetRow}`
             : `ستون‌های K و L (عناوین) | ستون M (متن کامل انگلیسی) | ستون N (متن کامل فارسی) | ستون O (لینک مرجع کد)`;
           const writeCellsText = sheetRow > 1
-            ? `لینکدین در P${sheetRow} | مدیوم/ساب‌استک در Q${sheetRow} | اینستاگرام در R${sheetRow} | پرتال سایت در S${sheetRow}`
-            : `ستون P (لینکدین) | ستون Q (مدیوم/ساب‌استک) | ستون R (اینستاگرام) | ستون S (پرتال سایت)`;
+            ? `لینکدین در P${sheetRow} | مدیوم/ساب‌استک در Q${sheetRow} | اینستاگرام در R${sheetRow} | پرتال سایت در S${sheetRow} | یوتیوب در T${sheetRow} | دانشگاه متاورس در U${sheetRow}`
+            : `ستون P (لینکدین) | ستون Q (مدیوم/ساب‌استک) | ستون R (اینستاگرام) | ستون S (پرتال سایت) | ستون T (یوتیوب) | ستون U (دانشگاه متاورس)`;
 
           const highPriorityCats = ["task-deliveries", "news", "features", "stability-bottlenecks", "service-announcements"];
           const priorityBadge = highPriorityCats.includes(catSlug)
             ? "🔥 ویژه (اقدام اولویت‌دار رسانه)"
             : "📌 استاندارد (تقویم محتوایی)";
           const channelGuides = {
-            "task-deliveries": "LinkedIn (معرفی دستاورد و امتیاز متخصص) ، Medium / Substack ، پرتال خبری metarang.com",
-            "news": "Instagram (پست/استوری) ، LinkedIn ، پرتال خبری metarang.com ، Substack",
-            "features": "Instagram (معرفی قابلیت) ، LinkedIn ، Medium ، پرتال خبری metarang.com",
-            "algorithms": "Medium & Substack (مقاله عمیق فنی) ، LinkedIn ، پرتال متارنگ",
-            "executive-docs": "LinkedIn (معماری سازمانی) ، Medium & Substack ، پرتال متارنگ",
-            "technologies": "LinkedIn (معرفی پشته فنی متن‌باز) ، Medium ، پرتال متارنگ",
-            "tutorials-guides": "Medium & Substack (آموزش توسعه‌دهندگان) ، LinkedIn ، پرتال متارنگ",
-            "stability-bottlenecks": "LinkedIn & Medium (گزارش پایداری و مهندسی مقیاس‌پذیری) ، پرتال متارنگ",
+            "task-deliveries": "LinkedIn (معرفی دستاورد متخصص) ، Medium / Substack ، پرتال خبری metarang.com ، دانشگاه متاورس",
+            "news": "Instagram (پست/استوری) ، YouTube ، LinkedIn ، پرتال خبری metarang.com",
+            "features": "YouTube (ویدیوی معرفی قابلیت) ، Instagram ، LinkedIn ، پرتال خبری metarang.com ، دانشگاه متاورس",
+            "algorithms": "دانشگاه متاورس (مقاله علمی) ، Medium & Substack ، LinkedIn ، پرتال متارنگ",
+            "articles": "دانشگاه متاورس (مقاله مرجع) ، Medium & Substack ، LinkedIn ، پرتال متارنگ",
+            "executive-docs": "دانشگاه متاورس (سند معماری) ، LinkedIn ، Medium & Substack ، پرتال متارنگ",
+            "technologies": "دانشگاه متاورس ، YouTube (معرفی پشته فنی) ، LinkedIn ، Medium",
+            "tutorials-guides": "دانشگاه متاورس (درس‌نامه آموزشی) ، YouTube (ویدیوی آموزشی) ، Medium & Substack ، LinkedIn",
+            "stability-bottlenecks": "دانشگاه متاورس ، LinkedIn & Medium (گزارش مهندسی مقیاس‌پذیری) ، پرتال متارنگ",
             "service-announcements": "LinkedIn ، پرتال رسمی metarang.com ، کانال اطلاع‌رسانی",
-            "tasks": "LinkedIn (فراخوان جذب مشارکت‌کننده متن‌باز) ، پرتال متارنگ",
-            "bugs": "گزارش شفافیت فنی در پرتال توسعه‌دهندگان و LinkedIn (در صورت اهمیت امنیتی)"
+            "tasks": "LinkedIn (فراخوان جذب مشارکت‌کننده متن‌باز) ، پرتال متارنگ ، دانشگاه متاورس",
+            "bugs": "گزارش شفافیت فنی در پرتال توسعه‌دهندگان و دانشگاه متاورس"
           };
-          const recommendedChannels = channelGuides[catSlug] || "LinkedIn ، Medium / Substack ، Instagram ، پرتال خبری metarang.com";
+          const recommendedChannels = channelGuides[catSlug] || "LinkedIn ، Medium / Substack ، Instagram ، پرتال metarang.com ، YouTube ، دانشگاه متاورس";
           const safeCatTag = catSlug.replace(/[^a-zA-Z0-9]/g, "_");
           const safeRepoTag = targetRepoSlug.replace(/[^a-zA-Z0-9]/g, "_");
           const hashtags = `#MetaRang #WORLD_OF_METARANG #OpenSource #${safeCatTag} #${safeRepoTag}`;
