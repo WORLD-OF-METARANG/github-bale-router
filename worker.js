@@ -1044,7 +1044,7 @@ async function sendWithThreeBotPool(chatId, rawText, env, meta = {}, forcedBotIn
   }
 
   // All 3 bots failed -> Send Dead-Letter Diagnostic Card
-  const deadLetterChatId = env.DEAD_LETTER_CHAT_ID || "2222222";
+  const deadLetterChatId = env.DEAD_LETTER_CHAT_ID || "4812582801";
   if (String(chatId) !== String(deadLetterChatId)) {
     const diagText = [
       `🆘 هشدار سلامت روتر (DEAD-LETTER ALERT)`,
@@ -1255,7 +1255,7 @@ function detectAffectedModules(commits) {
  * ==============================================================================
  */
 async function resolveRepoConfig(repoName, env) {
-  const fallbackChatId = env.FALLBACK_DEV_CHAT_ID || "11111111";
+  const fallbackChatId = env.FALLBACK_DEV_CHAT_ID || "4812582801";
   const defaultCfg = {
     team_chat_id: fallbackChatId,
     project_title_fa: repoName,
