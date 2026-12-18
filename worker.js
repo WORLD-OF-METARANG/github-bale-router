@@ -185,8 +185,21 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     }
 
     if (isBotSender) {
-      const msg = `🤖 [${sender.login}] ${commits.length} کامیت خودکار در شاخه ${branch} مخزن ${repoName} ثبت کرد 🔗 ${compareUrl}`;
-      queueMessage(teamChatId, msg);
+      const allTouchedFiles = commits.flatMap((c) => [
+        ...(c.added || []),
+        ...(c.modified || []),
+        ...(c.removed || [])
+      ]);
+      const isAutomatedMaintenance =
+        repoName === "metarang-media" ||
+        allTouchedFiles.length === 0 ||
+        allTouchedFiles.every((fp) =>
+          /^(archives\/|ledger\/|contributors\/|docs\/DISCUSSIONS_INDEX\.md|docs\/tasks\/.*\/DISCUSSION\.md|llms(-full)?\.txt|sitemap.*\.xml)/i.test(String(fp))
+        );
+      if (!isAutomatedMaintenance) {
+        const msg = `🤖 [${sender.login}] ${commits.length} کامیت خودکار در شاخه ${branch} مخزن ${repoName} ثبت کرد 🔗 ${compareUrl}`;
+        queueMessage(teamChatId, msg);
+      }
     } else {
       const affectedModules = detectAffectedModules(commits);
       const lines = [
@@ -542,8 +555,7 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     const reviewUrl = review.html_url || pr.html_url;
 
     if (isBotSender) {
-      const msg = `🤖 [${sender.login}] نتیجه بررسی خودکار (${verdict}) روی PR #${pr.number} در مخزن ${repoName} ثبت کرد 🔗 ${reviewUrl}`;
-      queueMessage(teamChatId, msg);
+      // Automated bot review pings suppressed in workgroups
     } else {
       const shortReview = cleanSnippet(reviewBody, 500);
       const msg = [
@@ -741,6 +753,48 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
 
     if (repoName === "ci-actions") {
       queueMessage(CENTRAL_CHANNELS.SECURITY_AND_GATE, failMsg);
+    }
+  }
+
+  // ----------------------------------------------------------------------------
+  // EVENT 11: OFFICIAL DISCUSSION PUBLISHED -> ACTIONABLE MEDIA BRIEF FOR CONTENT TEAM
+  // ----------------------------------------------------------------------------
+  else if (eventType === "discussion" && payload.action === "created") {
+    const disc = payload.discussion || {};
+    const catSlug = disc.category?.slug || "general";
+    const catName = disc.category?.name || catSlug;
+    if (!["active-media-status", "specialist-rankings"].includes(catSlug)) {
+      const discTitle = cleanSnippet(disc.title || "دیسکاشن جدید متارنگ", 260);
+      const discUrl = disc.html_url || `${repoUrl}/discussions/${disc.number || ""}`;
+      const bodyText = String(disc.body || "");
+
+      const citizenMatch = bodyText.match(/HM-\d{7}/);
+      const xpMatch = bodyText.match(/([0-9][0-9,.]*)\s*XP/i);
+      const slaOnTime = /ON[-_ ]TIME|بدون تأخیر/i.test(bodyText);
+      const slaDelayed = /DELAYED|با تأخیر/i.test(bodyText);
+      const slaLabel = slaOnTime ? "✅ بدون تأخیر (On-Time SLA)" : (slaDelayed ? "⚠️ با تأخیر (Delayed)" : "📋 ثبت استاندارد");
+
+      const briefLines = [
+        `📣🎬 بسته خبری آماده بازنشر در رسانه‌ها (Media Brief)`,
+        `━━━━━━━━━━━━━━━━━━━━`,
+        `📂 دسته‌بندی: ${catName} (${catSlug})`,
+        `📌 عنوان رسمی: ${discTitle}`
+      ];
+      if (citizenMatch || xpMatch) {
+        briefLines.push(
+          `👨‍💻 شناسه متخصص: ${citizenMatch ? citizenMatch[0] : "تیم توسعه متارنگ"} | 🏆 امتیاز: ${xpMatch ? xpMatch[0] : "ثبت در دفترکل"}`,
+          `⏱ وضعیت تحویل: ${slaLabel}`
+        );
+      }
+      briefLines.push(
+        `🕒 زمان انتشار: ${timeFa}`,
+        `🔗 لینک مستقیم دیسکاشن دوزبانه (FA/EN + SEO Schema):`,
+        discUrl,
+        `━━━━━━━━━━━━━━━━━━━━`,
+        `🎯 اقدام تیم تولید محتوا و رسانه:`,
+        `لطفا محتوای دوزبانه این دستاورد را برای بازنشر تخصصی در کانال‌های رسمی (لینکدین، مدیوم، ساب‌استک، اینستاگرام و پرتال خبری متارنگ) برنامه‌ریزی و لینک انتشار را در شیت رسانه ثبت نمایید.`
+      );
+      queueMessage(teamChatId, briefLines.join("\n"));
     }
   }
 

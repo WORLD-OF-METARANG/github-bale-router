@@ -95,4 +95,63 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("suppresses automated bot archive push spam on metarang-media while delivering Actionable Media Briefs on new discussions", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    try {
+      const env = {
+        REPO_REGISTRY_KV: createMemoryKV(seed),
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "11111111"
+      };
+      const ctxMock = { promises: [], waitUntil(p) { this.promises.push(p); } };
+
+      const botPushReq = new Request("https://router.metarang.com/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-GitHub-Event": "push", "X-GitHub-Delivery": "t-push-1" },
+        body: JSON.stringify({
+          ref: "refs/heads/main",
+          repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+          sender: { login: "world-of-metarang-governance-app[bot]", type: "Bot" },
+          commits: [{ id: "abc1234", message: "chore: 30-min archive", modified: ["archives/2026/12/W51/18/media-status.json"] }]
+        })
+      });
+      await workerMod.default.fetch(botPushReq, env, ctxMock);
+      await Promise.all(ctxMock.promises);
+      assert.equal(sent.length, 0);
+
+      ctxMock.promises = [];
+      const discReq = new Request("https://router.metarang.com/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-GitHub-Event": "discussion", "X-GitHub-Delivery": "t-disc-1" },
+        body: JSON.stringify({
+          action: "created",
+          repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+          sender: { login: "world-of-metarang-governance-app[bot]", type: "Bot" },
+          discussion: {
+            number: 25,
+            title: "[TASK DELIVERY] MR-INFRA-07-CONTRACTS Completed",
+            html_url: "https://github.com/WORLD-OF-METARANG/metarang-media/discussions/25",
+            category: { slug: "task-deliveries", name: "Task Deliveries" },
+            body: "Citizen: HM-2000001 | Award: 4106.6 XP | SLA: ON-TIME"
+          }
+        })
+      });
+      await workerMod.default.fetch(discReq, env, ctxMock);
+      await Promise.all(ctxMock.promises);
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0].body.text.includes("بسته خبری آماده بازنشر"));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
 });
