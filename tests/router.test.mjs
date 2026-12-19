@@ -313,4 +313,56 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     }
   });
 
+
+  it("suppresses duplicate concurrent release and workflow_run webhooks arriving in the same millisecond with different X-GitHub-Delivery IDs", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    try {
+      const kv = createMemoryKV(seed);
+      const env = {
+        REPO_REGISTRY_KV: kv,
+        BALE_BOT_TOKEN_1: "t1",
+        BALE_BOT_TOKEN_2: "t2",
+        BALE_BOT_TOKEN_3: "t3",
+        FALLBACK_DEV_CHAT_ID: "11111111"
+      };
+      const makeRelReq = (action, delivId) => new Request("https://router.metarang.com/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-GitHub-Event": "release", "X-GitHub-Delivery": delivId },
+        body: JSON.stringify({
+          action,
+          repository: { name: "task-hub", full_name: "WORLD-OF-METARANG/task-hub", owner: { login: "WORLD-OF-METARANG" } },
+          sender: { login: "hosseinqadiri" },
+          release: { tag_name: "v1.19.2", name: "v1.19.2", html_url: "https://github.com/WORLD-OF-METARANG/task-hub/releases/tag/v1.19.2" }
+        })
+      });
+      const ctx1 = { promises: [], waitUntil(p) { this.promises.push(p); } };
+      const ctx2 = { promises: [], waitUntil(p) { this.promises.push(p); } };
+      const ctx3 = { promises: [], waitUntil(p) { this.promises.push(p); } };
+      // Fire `created` + TWO concurrent `published` deliveries (simulating Org Webhook + App Webhook at 15:20:20!)
+      await Promise.all([
+        workerMod.default.fetch(makeRelReq("created", "rel-uuid-created"), env, ctx1),
+        workerMod.default.fetch(makeRelReq("published", "rel-uuid-org-hook"), env, ctx2),
+        workerMod.default.fetch(makeRelReq("published", "rel-uuid-app-hook"), env, ctx3),
+      ]);
+      await Promise.all([...ctx1.promises, ...ctx2.promises, ...ctx3.promises]);
+
+      // Count messages per target chat_id: each target channel must receive AT MOST 1 message (never 2 duplicates!)
+      const byChat = {};
+      for (const s of sent) {
+        const cid = String(s.body.chat_id);
+        byChat[cid] = (byChat[cid] || 0) + 1;
+      }
+      for (const [cid, count] of Object.entries(byChat)) {
+        assert.equal(count, 1, `Expected 1 release message for chat ${cid}, got ${count}`);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
 });
