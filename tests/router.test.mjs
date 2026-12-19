@@ -263,4 +263,54 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     }
   });
 
+
+  it("stores verified KV delivery receipt AFTER Bale HTTP 200 and exposes authenticated GET /audit/bale-receipts & Group 6129972728 routing", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    try {
+      const kv = createMemoryKV(seed);
+      const env = {
+        REPO_REGISTRY_KV: kv,
+        AUDIT_API_KEY: "audit-secret-key-test",
+        BALE_BOT_TOKEN_1: "t1",
+        BALE_BOT_TOKEN_2: "t2",
+        BALE_BOT_TOKEN_3: "t3",
+        FALLBACK_DEV_CHAT_ID: "11111111"
+      };
+      const ctx = { promises: [], waitUntil(p) { this.promises.push(p); } };
+      await workerMod.default.fetch(new Request("https://router.metarang.com/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-GitHub-Event": "issues", "X-GitHub-Delivery": "deliv-audit-6129" },
+        body: JSON.stringify({
+          action: "opened",
+          repository: { name: "audit-engine", full_name: "WORLD-OF-METARANG/audit-engine", owner: { login: "WORLD-OF-METARANG" } },
+          sender: { login: "hosseinqadiri" },
+          issue: { number: 1, title: "[MR-AUDIT-02] Infra check", html_url: "https://github.com/WORLD-OF-METARANG/audit-engine/issues/1" }
+        })
+      }), env, ctx);
+      await Promise.all(ctx.promises);
+      assert.equal(sent.length, 1);
+      assert.equal(String(sent[0].body.chat_id), "6129972728");
+
+      const unauth = await workerMod.default.fetch(new Request("https://router.metarang.com/audit/bale-receipts"), env, ctx);
+      assert.equal(unauth.status, 401);
+
+      const authRes = await workerMod.default.fetch(new Request("https://router.metarang.com/audit/bale-receipts", {
+        headers: { "X-Audit-Key": "audit-secret-key-test" }
+      }), env, ctx);
+      assert.equal(authRes.status, 200);
+      const data = await authRes.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.infra_audit_group_id, "6129972728");
+      assert.ok(data.recent_delivered.length >= 1);
+      assert.equal(data.recent_delivered[0].delivered_ok, true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
 });

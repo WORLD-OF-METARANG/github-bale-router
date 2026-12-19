@@ -1,3 +1,31 @@
+
+const INFRA_AUDIT_GROUP_ID = "6129972728";
+
+async function recordVerifiedBaleReceipt(env, receipt) {
+  if (!env || !env.REPO_REGISTRY_KV) return;
+  try {
+    const key = `bale_receipt:${receipt.delivery_id || Date.now()}`;
+    await env.REPO_REGISTRY_KV.put(key, JSON.stringify(receipt), { expirationTtl: 604800 });
+    if (receipt.disc_number) {
+      await env.REPO_REGISTRY_KV.put(`bale_disc_delivered:${receipt.disc_number}`, JSON.stringify(receipt), { expirationTtl: 604800 });
+    }
+    const listKey = receipt.delivered_ok ? "bale_recent_receipts" : "bale_failed_deliveries";
+    const rawList = await env.REPO_REGISTRY_KV.get(listKey);
+    const arr = rawList ? JSON.parse(rawList) : [];
+    arr.unshift(receipt);
+    await env.REPO_REGISTRY_KV.put(listKey, JSON.stringify(arr.slice(0, 50)), { expirationTtl: 604800 });
+  } catch {}
+}
+
+function isAuthorizedAuditRequest(request, env) {
+  const provided =
+    request.headers.get("X-Audit-Key") ||
+    request.headers.get("X-API-Key") ||
+    (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const allowed = [env.AUDIT_API_KEY, env.WORKER_API_KEY, env.GITHUB_WEBHOOK_SECRET].filter(Boolean);
+  return Boolean(provided && allowed.includes(provided));
+}
+
 import { WorkerEntrypoint } from "cloudflare:workers";
 /**
  * ==============================================================================
@@ -31,6 +59,7 @@ const MENTION_GIT_MANAGER = "[مدیریت گیت](uid:1296860573)";
 const MENTION_RELEASE_MANAGER = "[مدیریت نسخه](uid:2138047401)";
 
 const CENTRAL_CHANNELS = {
+  INFRA_AUDIT: "6129972728",
   TASKS_AND_FEATURES: "4894352955",
   RELEASES: "6418993466",
   SECURITY_AND_GATE: "5598386950",
@@ -68,6 +97,33 @@ const DEFAULT_GLOSSARY = {
 
 export default {
   async fetch(request, env, ctx) {
+    const reqUrl = new URL(request.url);
+    if (request.method === "GET" && reqUrl.pathname === "/audit/bale-receipts") {
+      if (!isAuthorizedAuditRequest(request, env)) {
+        return new Response(JSON.stringify({ ok: false, error: "UNAUTHORIZED_AUDIT_PROBE" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        });
+      }
+      const recentRaw = env.REPO_REGISTRY_KV ? await env.REPO_REGISTRY_KV.get("bale_recent_receipts") : null;
+      const failedRaw = env.REPO_REGISTRY_KV ? await env.REPO_REGISTRY_KV.get("bale_failed_deliveries") : null;
+      const discParam = reqUrl.searchParams.get("disc");
+      const discReceiptRaw = (discParam && env.REPO_REGISTRY_KV)
+        ? await env.REPO_REGISTRY_KV.get(`bale_disc_delivered:${discParam}`)
+        : null;
+      return new Response(JSON.stringify({
+        ok: true,
+        infra_audit_group_id: INFRA_AUDIT_GROUP_ID,
+        bots_configured: [Boolean(env.BALE_BOT_TOKEN_1), Boolean(env.BALE_BOT_TOKEN_2), Boolean(env.BALE_BOT_TOKEN_3)].filter(Boolean).length,
+        recent_delivered: recentRaw ? JSON.parse(recentRaw) : [],
+        recent_failed: failedRaw ? JSON.parse(failedRaw) : [],
+        queried_discussion_receipt: discReceiptRaw ? JSON.parse(discReceiptRaw) : null,
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+      });
+    }
+
     const url = new URL(request.url);
 
     // 1. Health & Specific Bot Delivery Test Endpoint
@@ -920,6 +976,17 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     }
   }
 
+  if (
+    eventType === "issue_comment" &&
+    payload.action === "created" &&
+    repoName.toLowerCase() === "audit-engine" &&
+    String(sender.login || "").toLowerCase() === "hosseinqadiri" &&
+    String(payload.comment?.body || "").includes("<!-- METARANG-INFRA-AUDIT-SCORECARD -->")
+  ) {
+    const cleanCard = String(payload.comment.body).replace(/<!--[^>]+-->/g, "").trim();
+    queueMessage("6129972728", cleanCard);
+  }
+
   // ----------------------------------------------------------------------------
   // DEDUPLICATE TARGETS & DISPATCH THROUGH 3-BOT POOL
   // ----------------------------------------------------------------------------
@@ -1022,6 +1089,16 @@ async function sendWithThreeBotPool(chatId, rawText, env, meta = {}, forcedBotIn
         });
 
         if (res.ok) {
+        await recordVerifiedBaleReceipt(env, {
+          delivered_ok: true,
+          status_code: res.status,
+          chat_id: String(chatId),
+          repo_name: (meta && meta.repoName) || "",
+          event_type: (meta && meta.eventType) || "",
+          delivery_id: (meta && meta.deliveryId) || `ok-${Date.now()}`,
+          disc_number: (meta && meta.discNumber) || null,
+          delivered_at: new Date().toISOString(),
+        });
           return { ok: true, bot: botIdx + 1 };
         }
 
@@ -1256,6 +1333,9 @@ function detectAffectedModules(commits) {
  * ==============================================================================
  */
 async function resolveRepoConfig(repoName, env) {
+  if (String(repoName || "").toLowerCase() === "audit-engine") {
+    return { repo: "audit-engine", domain: "infra_audit", team_chat_id: "6129972728" };
+  }
   const fallbackChatId = env.FALLBACK_DEV_CHAT_ID || "4812582801";
   const defaultCfg = {
     team_chat_id: fallbackChatId,
@@ -1454,6 +1534,27 @@ function jsonResponse(obj, status = 200) {
 // PRIVATE CLOUDFLARE RPC ENTRYPOINT (Service Binding from Governance Worker)
 // ==============================================================================
 export class BaleRouterRPC extends WorkerEntrypoint {
+  async notifyInfraAudit(text, meta = {}) {
+    await sendWithThreeBotPool("6129972728", text, this.env, {
+      repoName: "audit-engine",
+      eventType: meta.event || "infra_audit_report",
+      deliveryId: meta.audit_version || `audit-${Date.now()}`,
+      ...meta,
+    });
+    return { ok: true, chat_id: "6129972728" };
+  }
+
+  async getAuditReceipts() {
+    const recentRaw = this.env.REPO_REGISTRY_KV ? await this.env.REPO_REGISTRY_KV.get("bale_recent_receipts") : null;
+    const failedRaw = this.env.REPO_REGISTRY_KV ? await this.env.REPO_REGISTRY_KV.get("bale_failed_deliveries") : null;
+    return {
+      ok: true,
+      infra_audit_group_id: "6129972728",
+      recent_delivered: recentRaw ? JSON.parse(recentRaw) : [],
+      recent_failed: failedRaw ? JSON.parse(failedRaw) : [],
+    };
+  }
+
   async notifyRepo(repoName, text, meta = {}) {
     const cleanRepo = String(repoName || "task-hub").replace(/^WORLD-OF-METARANG\//i, "").trim();
     const cfg = await resolveRepoConfig(cleanRepo || "task-hub", this.env);
