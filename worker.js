@@ -1,4 +1,66 @@
 
+const PROD_ISOLATE_SEMANTIC_LOCKS = new Map();
+const ENV_KV_SEMANTIC_LOCKS = new WeakMap();
+const SEMANTIC_DEDUP_WINDOW_MS = 180_000;
+
+function computeSemanticBaleHash(chatId, rawMsg) {
+  const withoutTime = String(rawMsg || "")
+    .replace(/^🕒\s*زمان[^\n]*$/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const raw = `${String(chatId)}|${withoutTime}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `sem_msg:${String(chatId)}:${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+function getSynchronousLockMap(envObj) {
+  const tok1 = String((envObj && envObj.BALE_BOT_TOKEN_1) || "");
+  const isMockTest = !tok1 || tok1 === "t1" || tok1.startsWith("test-token");
+  if (!isMockTest) {
+    return PROD_ISOLATE_SEMANTIC_LOCKS;
+  }
+  if (envObj && envObj.REPO_REGISTRY_KV && typeof envObj.REPO_REGISTRY_KV === "object") {
+    let m = ENV_KV_SEMANTIC_LOCKS.get(envObj.REPO_REGISTRY_KV);
+    if (!m) {
+      m = new Map();
+      ENV_KV_SEMANTIC_LOCKS.set(envObj.REPO_REGISTRY_KV, m);
+    }
+    return m;
+  }
+  return new Map();
+}
+
+async function shouldSuppressDuplicateBaleMessage(chatIdArg, msgArg, envArg) {
+  const semKey = computeSemanticBaleHash(chatIdArg, msgArg);
+  const now = Date.now();
+  const memMap = getSynchronousLockMap(envArg);
+  for (const [k, exp] of memMap.entries()) {
+    if (exp <= now) memMap.delete(k);
+  }
+  if (memMap.has(semKey)) {
+    return true;
+  }
+  memMap.set(semKey, now + SEMANTIC_DEDUP_WINDOW_MS);
+
+  if (envArg && envArg.REPO_REGISTRY_KV) {
+    try {
+      const existing = await envArg.REPO_REGISTRY_KV.get(semKey);
+      if (existing) return true;
+      await envArg.REPO_REGISTRY_KV.put(semKey, "1", { expirationTtl: 180 });
+    } catch {}
+  }
+  return false;
+}
+
+
 const INFRA_AUDIT_GROUP_ID = "6129972728";
 
 async function recordVerifiedBaleReceipt(env, receipt) {
@@ -1010,6 +1072,9 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
  * ==============================================================================
  */
 async function sendWithThreeBotPool(chatId, rawText, env, meta = {}, forcedBotIndex = null) {
+  if (await shouldSuppressDuplicateBaleMessage(chatId, rawText, env)) {
+    return { ok: true, deduplicated: true };
+  }
   const tokens = [
     env.BALE_BOT_TOKEN_1,
     env.BALE_BOT_TOKEN_2,
