@@ -1039,6 +1039,13 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     payload.workflow_run?.conclusion === "failure"
   ) {
     const wf = payload.workflow_run || {};
+    const STALE_WORKFLOW_RUN_MAX_AGE_MS = 30 * 60 * 1000;
+    const runTimestampIso = wf.updated_at || wf.run_started_at || wf.created_at || "";
+    const runTimestampMs = runTimestampIso ? Date.parse(runTimestampIso) : NaN;
+    if (!Number.isNaN(runTimestampMs) && Date.now() - runTimestampMs > STALE_WORKFLOW_RUN_MAX_AGE_MS) {
+      return;
+    }
+
     const wfName = wf.name || "CI/CD Workflow";
     const runUrl = wf.html_url || `${repoUrl}/actions`;
     const branch = wf.head_branch || "unknown";

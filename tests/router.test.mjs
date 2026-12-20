@@ -1014,4 +1014,53 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("suppresses workflow_run failure webhooks older than 30 minutes with 0 Bale sends and 0 KV writes (MR-KV-SHIELD-01)", async () => {
+    const workerMod = await import("../worker.js");
+    const putKeys = [];
+    const kv = createMemoryKV();
+    const origPut = kv.put.bind(kv);
+    kv.put = async (k, v, opts) => {
+      putKeys.push(k);
+      return origPut(k, v, opts);
+    };
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init?.body || "{}") });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 999 } }), { status: 200 });
+    };
+    const env = {
+      GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+      REPO_REGISTRY_KV: kv,
+      BALE_BOT_TOKEN_1: "test-token-stale-1",
+    };
+    try {
+      const staleIso = new Date(Date.now() - 45 * 60 * 1000).toISOString();
+      const req = await signGitHubRequest(
+        workerMod,
+        "https://router.metarang.com/",
+        "workflow_run",
+        "stale-wf-run-001",
+        {
+          action: "completed",
+          repository: { name: "web-nextjs", full_name: "WORLD-OF-METARANG/web-nextjs", html_url: "https://github.com/WORLD-OF-METARANG/web-nextjs" },
+          sender: { login: "hosseinqadiri" },
+          workflow_run: {
+            name: "MetaRang Unified Governance & CI",
+            conclusion: "failure",
+            head_branch: "main",
+            updated_at: staleIso,
+            html_url: "https://github.com/WORLD-OF-METARANG/web-nextjs/actions/runs/1",
+          },
+        }
+      );
+      const res = await workerMod.default.fetch(req, env, { waitUntil() {} });
+      assert.equal(res.status, 200);
+      assert.equal(sent.length, 0);
+      assert.equal(putKeys.length, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
