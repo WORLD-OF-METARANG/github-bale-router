@@ -7,9 +7,9 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-const REQUIRED_39_REPOS = [
+const REQUIRED_40_REPOS = [
   ".github", "admin-panel", "ai-mcp-server", "ai-npc-engine", "app-reactjs",
-  "assets-3d-models", "blockchain-abi", "ci-actions", "code-graph",
+  "assets-3d-models", "audit-engine", "blockchain-abi", "ci-actions", "code-graph",
   "contracts-citizen-levels", "contracts-sovereign-assets", "core-algorithms",
   "core-microservices", "dao-governance", "defi-uniswap-liquidity",
   "executive-specs", "faqhub-api", "faqhub-web", "geo-maps",
@@ -20,24 +20,90 @@ const REQUIRED_39_REPOS = [
   "world-3d-server"
 ];
 
-function createMemoryKV(seedObj) {
+const TEST_GH_SECRET = "unit-test-github-webhook-key";
+const TEST_XP_SECRET = "unit-test-xp-award-hmac-key";
+const TEST_ADMIN_TOKEN = "unit-test-admin-sync-token";
+
+function createMemoryKV(seedObj = {}) {
   const store = new Map();
   for (const [k, v] of Object.entries(seedObj)) {
     store.set(k, typeof v === "string" ? v : JSON.stringify(v));
   }
   return {
+    store,
     async get(key) { return store.has(key) ? store.get(key) : null; },
     async put(key, val) { store.set(key, String(val)); }
   };
 }
 
-describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
+async function signGitHubRequest(workerMod, url, eventName, deliveryId, bodyObj, secret = TEST_GH_SECRET) {
+  const rawBody = JSON.stringify(bodyObj);
+  const sigHex = await workerMod.computeHmacSha256Hex(rawBody, secret);
+  return new Request(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-GitHub-Event": eventName,
+      "X-GitHub-Delivery": deliveryId,
+      "X-Hub-Signature-256": `sha256=${sigHex}`
+    },
+    body: rawBody
+  });
+}
+
+async function signXpRequest(workerMod, bodyObj, secret = TEST_XP_SECRET, { ts = Math.floor(Date.now() / 1000), includeTs = true, deliveryId = "" } = {}) {
+  const rawBody = JSON.stringify(bodyObj);
+  const signingInput = includeTs ? `${ts}.${rawBody}` : rawBody;
+  const sigHex = await workerMod.computeHmacSha256Hex(signingInput, secret);
+  const headers = {
+    "Content-Type": "application/json",
+    "X-MetaRang-Signature-256": `sha256=${sigHex}`
+  };
+  if (includeTs) headers["X-MetaRang-Timestamp"] = String(ts);
+  if (deliveryId) headers["X-MetaRang-Delivery-Id"] = deliveryId;
+  return new Request("https://router.metarang.com/api/xp-award", {
+    method: "POST",
+    headers,
+    body: rawBody
+  });
+}
+
+function buildSampleXpPayload(overrides = {}) {
+  return {
+    schema_version: "1.1.0",
+    delivery_id: "web-nextjs:pr-88:MR-XP-BALE-NOTIFY-01",
+    event_source: "pull_request.closed",
+    repo_slug: "web-nextjs",
+    task_uid: "MR-XP-BALE-NOTIFY-01",
+    activity_title: "feat(portal): ship live XP notification widget and schema parity",
+    xp_awarded: 1125.5,
+    base_score: 900,
+    q_exec: 1.25,
+    gamma_multiplier: 1.25,
+    review_quality_note: "0 دور اصلاح · اعتبار 98.5/100",
+    github_login: "hosseinqadiri",
+    citizen_id: "HM-2000001",
+    total_xp: 7450.5,
+    developer_level: "⚡ Principal Engineer / مهندس راهبر",
+    tier_slug: "L3_Principal",
+    leaderboard_rank: 1,
+    total_contributors: 14,
+    delivered_tasks_count: 19,
+    science_branch: "frontend-engineering",
+    branch_xp: 3820.0,
+    resume_url: "https://github.com/WORLD-OF-METARANG/task-hub/blob/main/contributors/profiles/HM-2000001.md",
+    pr_or_issue_url: "https://github.com/WORLD-OF-METARANG/web-nextjs/pull/88",
+    ...overrides
+  };
+}
+
+describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
   const seed = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "kv-seed.json"), "utf8"));
   const workerMod = await import("../worker.js");
 
-  it("maps 100% of all 39 active repositories in kv-seed.json with valid team_chat_id", () => {
-    assert.equal(REQUIRED_39_REPOS.length, 39);
-    for (const repo of REQUIRED_39_REPOS) {
+  it("maps 100% of all 40 active repositories (including audit-engine) in kv-seed.json with valid team_chat_id", () => {
+    assert.equal(REQUIRED_40_REPOS.length, 40);
+    for (const repo of REQUIRED_40_REPOS) {
       const entry = seed[`repo:${repo}`];
       assert.ok(entry, `Missing kv-seed.json entry for repo:${repo}`);
       assert.ok(
@@ -45,10 +111,11 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
         `Invalid team_chat_id for repo:${repo}`
       );
     }
+    assert.equal(seed["repo:audit-engine"]?.team_chat_id, "6129972728");
     assert.equal(seed["repo:security-gate"]?.alias_of, "security-http3-api");
   });
 
-  it("resolves direct repos and legacy aliases cleanly via resolveRepoConfig", async () => {
+  it("resolves direct repos, legacy aliases, and kv-seed.json fallback on KV miss via resolveRepoConfig", async () => {
     const kv = createMemoryKV(seed);
     const env = { REPO_REGISTRY_KV: kv, FALLBACK_DEV_CHAT_ID: "11111111" };
 
@@ -57,6 +124,13 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
 
     const legacy = await workerMod.resolveRepoConfig("security-gate", env);
     assert.equal(legacy.team_chat_id, "5598386950");
+
+    // Empty KV should still resolve deterministically from embedded kv-seed.json
+    const emptyKvEnv = { REPO_REGISTRY_KV: createMemoryKV({}), FALLBACK_DEV_CHAT_ID: "11111111" };
+    const webCfg = await workerMod.resolveRepoConfig("web-nextjs", emptyKvEnv);
+    assert.equal(webCfg.team_chat_id, "5243326621");
+    const auditCfg = await workerMod.resolveRepoConfig("WORLD-OF-METARANG/audit-engine", emptyKvEnv);
+    assert.equal(auditCfg.team_chat_id, "6129972728");
   });
 
   it("dispatches sub-issue fan-out notifications via BaleRouterRPC.notifySubIssueFanout", async () => {
@@ -107,6 +181,7 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     try {
       const env = {
         REPO_REGISTRY_KV: createMemoryKV(seed),
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
         BALE_BOT_TOKEN_1: "test-token-1",
         BALE_BOT_TOKEN_2: "test-token-2",
         BALE_BOT_TOKEN_3: "test-token-3",
@@ -114,36 +189,28 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
       };
       const ctxMock = { promises: [], waitUntil(p) { this.promises.push(p); } };
 
-      const botPushReq = new Request("https://router.metarang.com/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-GitHub-Event": "push", "X-GitHub-Delivery": "t-push-1" },
-        body: JSON.stringify({
-          ref: "refs/heads/main",
-          repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
-          sender: { login: "world-of-metarang-governance-app[bot]", type: "Bot" },
-          commits: [{ id: "abc1234", message: "chore: 30-min archive", modified: ["archives/2026/12/W51/18/media-status.json"] }]
-        })
+      const botPushReq = await signGitHubRequest(workerMod, "https://router.metarang.com/", "push", "t-push-1", {
+        ref: "refs/heads/main",
+        repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "world-of-metarang-governance-app[bot]", type: "Bot" },
+        commits: [{ id: "abc1234", message: "chore: 30-min archive", modified: ["archives/2026/12/W51/18/media-status.json"] }]
       });
       await workerMod.default.fetch(botPushReq, env, ctxMock);
       await Promise.all(ctxMock.promises);
       assert.equal(sent.length, 0);
 
       ctxMock.promises = [];
-      const discReq = new Request("https://router.metarang.com/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-GitHub-Event": "discussion", "X-GitHub-Delivery": "t-disc-1" },
-        body: JSON.stringify({
-          action: "created",
-          repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
-          sender: { login: "world-of-metarang-governance-app[bot]", type: "Bot" },
-          discussion: {
-            number: 25,
-            title: "[TASK DELIVERY] MR-INFRA-07-CONTRACTS Completed",
-            html_url: "https://github.com/WORLD-OF-METARANG/metarang-media/discussions/25",
-            category: { slug: "task-deliveries", name: "Task Deliveries" },
-            body: "Citizen: HM-2000001 | Award: 4106.6 XP | SLA: ON-TIME"
-          }
-        })
+      const discReq = await signGitHubRequest(workerMod, "https://router.metarang.com/", "discussion", "t-disc-1", {
+        action: "created",
+        repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "world-of-metarang-governance-app[bot]", type: "Bot" },
+        discussion: {
+          number: 25,
+          title: "[TASK DELIVERY] MR-INFRA-07-CONTRACTS Completed",
+          html_url: "https://github.com/WORLD-OF-METARANG/metarang-media/discussions/25",
+          category: { slug: "task-deliveries", name: "Task Deliveries" },
+          body: "Citizen: HM-2000001 | Award: 4106.6 XP | SLA: ON-TIME"
+        }
       });
       await workerMod.default.fetch(discReq, env, ctxMock);
       await Promise.all(ctxMock.promises);
@@ -153,7 +220,6 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
       globalThis.fetch = origFetch;
     }
   });
-
 
   it("includes exact Central Google Sheet title, Discussions_Queue tab, row number, and K/L/M/N/O + P/Q/R/S cell coordinates in Media Briefs", async () => {
     const sent = [];
@@ -166,6 +232,7 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     try {
       const env = {
         REPO_REGISTRY_KV: createMemoryKV(seed),
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
         BALE_BOT_TOKEN_1: "test-token-1",
         BALE_BOT_TOKEN_2: "test-token-2",
         BALE_BOT_TOKEN_3: "test-token-3",
@@ -193,11 +260,8 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
       };
 
       const ctx1 = { promises: [], waitUntil(p) { this.promises.push(p); } };
-      await workerMod.default.fetch(new Request("https://router.metarang.com/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-GitHub-Event": "discussion", "X-GitHub-Delivery": "d-coord-1" },
-        body: JSON.stringify(payloadObj)
-      }), env, ctx1);
+      const req = await signGitHubRequest(workerMod, "https://router.metarang.com/", "discussion", "d-coord-1", payloadObj);
+      await workerMod.default.fetch(req, env, ctx1);
       await Promise.all(ctx1.promises);
       assert.equal(sent.length, 1);
       const msgText = sent[0].body.text;
@@ -215,7 +279,6 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     }
   });
 
-
   it("recommends Metaverse University and YouTube in channelGuides across tutorials-guides, articles, algorithms, executive-docs, and technologies", async () => {
     const sent = [];
     const origFetch = globalThis.fetch;
@@ -226,6 +289,7 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     try {
       const env = {
         REPO_REGISTRY_KV: createMemoryKV(seed),
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
         BALE_BOT_TOKEN_1: "test-token-1",
         BALE_BOT_TOKEN_2: "test-token-2",
         BALE_BOT_TOKEN_3: "test-token-3",
@@ -233,22 +297,19 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
       };
       for (const [idx, catSlug] of ["tutorials-guides", "articles", "algorithms", "executive-docs", "technologies"].entries()) {
         const ctx = { promises: [], waitUntil(p) { this.promises.push(p); } };
-        await workerMod.default.fetch(new Request("https://router.metarang.com/", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-GitHub-Event": "discussion", "X-GitHub-Delivery": `d-mat-${idx}` },
-          body: JSON.stringify({
-            action: "created",
-            repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
-            sender: { login: "hosseinqadiri", type: "User" },
-            discussion: {
-              number: 200 + idx,
-              title: `[TEST] ${catSlug}`,
-              html_url: `https://github.com/WORLD-OF-METARANG/metarang-media/discussions/${200 + idx}`,
-              category: { slug: catSlug, name: catSlug },
-              body: `<!-- METARANG-SHEET-ROW: 26 -->\nSample body`
-            }
-          })
-        }), env, ctx);
+        const req = await signGitHubRequest(workerMod, "https://router.metarang.com/", "discussion", `d-mat-${idx}`, {
+          action: "created",
+          repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+          sender: { login: "hosseinqadiri", type: "User" },
+          discussion: {
+            number: 200 + idx,
+            title: `[TEST] ${catSlug}`,
+            html_url: `https://github.com/WORLD-OF-METARANG/metarang-media/discussions/${200 + idx}`,
+            category: { slug: catSlug, name: catSlug },
+            body: `<!-- METARANG-SHEET-ROW: 26 -->\nSample body`
+          }
+        });
+        await workerMod.default.fetch(req, env, ctx);
         await Promise.all(ctx.promises);
       }
       assert.equal(sent.length, 5);
@@ -263,7 +324,6 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     }
   });
 
-
   it("stores verified KV delivery receipt AFTER Bale HTTP 200 and exposes authenticated GET /audit/bale-receipts & Group 6129972728 routing", async () => {
     const sent = [];
     const origFetch = globalThis.fetch;
@@ -275,6 +335,7 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
       const kv = createMemoryKV(seed);
       const env = {
         REPO_REGISTRY_KV: kv,
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
         AUDIT_API_KEY: "audit-secret-key-test",
         BALE_BOT_TOKEN_1: "t1",
         BALE_BOT_TOKEN_2: "t2",
@@ -282,16 +343,13 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
         FALLBACK_DEV_CHAT_ID: "11111111"
       };
       const ctx = { promises: [], waitUntil(p) { this.promises.push(p); } };
-      await workerMod.default.fetch(new Request("https://router.metarang.com/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-GitHub-Event": "issues", "X-GitHub-Delivery": "deliv-audit-6129" },
-        body: JSON.stringify({
-          action: "opened",
-          repository: { name: "audit-engine", full_name: "WORLD-OF-METARANG/audit-engine", owner: { login: "WORLD-OF-METARANG" } },
-          sender: { login: "hosseinqadiri" },
-          issue: { number: 1, title: "[MR-AUDIT-02] Infra check", html_url: "https://github.com/WORLD-OF-METARANG/audit-engine/issues/1" }
-        })
-      }), env, ctx);
+      const req = await signGitHubRequest(workerMod, "https://router.metarang.com/", "issues", "deliv-audit-6129", {
+        action: "opened",
+        repository: { name: "audit-engine", full_name: "WORLD-OF-METARANG/audit-engine", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri" },
+        issue: { number: 1, title: "[MR-AUDIT-02] Infra check", html_url: "https://github.com/WORLD-OF-METARANG/audit-engine/issues/1" }
+      });
+      await workerMod.default.fetch(req, env, ctx);
       await Promise.all(ctx.promises);
       assert.equal(sent.length, 1);
       assert.equal(String(sent[0].body.chat_id), "6129972728");
@@ -313,7 +371,6 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     }
   });
 
-
   it("suppresses duplicate concurrent release and workflow_run webhooks arriving in the same millisecond with different X-GitHub-Delivery IDs", async () => {
     const sent = [];
     const origFetch = globalThis.fetch;
@@ -325,33 +382,33 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
       const kv = createMemoryKV(seed);
       const env = {
         REPO_REGISTRY_KV: kv,
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
         BALE_BOT_TOKEN_1: "t1",
         BALE_BOT_TOKEN_2: "t2",
         BALE_BOT_TOKEN_3: "t3",
         FALLBACK_DEV_CHAT_ID: "11111111"
       };
-      const makeRelReq = (action, delivId) => new Request("https://router.metarang.com/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-GitHub-Event": "release", "X-GitHub-Delivery": delivId },
-        body: JSON.stringify({
-          action,
-          repository: { name: "task-hub", full_name: "WORLD-OF-METARANG/task-hub", owner: { login: "WORLD-OF-METARANG" } },
-          sender: { login: "hosseinqadiri" },
-          release: { tag_name: "v1.19.2", name: "v1.19.2", html_url: "https://github.com/WORLD-OF-METARANG/task-hub/releases/tag/v1.19.2" }
-        })
+      const makeRelReq = (action, delivId) => signGitHubRequest(workerMod, "https://router.metarang.com/", "release", delivId, {
+        action,
+        repository: { name: "task-hub", full_name: "WORLD-OF-METARANG/task-hub", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri" },
+        release: { tag_name: "v1.19.2", name: "v1.19.2", html_url: "https://github.com/WORLD-OF-METARANG/task-hub/releases/tag/v1.19.2" }
       });
       const ctx1 = { promises: [], waitUntil(p) { this.promises.push(p); } };
       const ctx2 = { promises: [], waitUntil(p) { this.promises.push(p); } };
       const ctx3 = { promises: [], waitUntil(p) { this.promises.push(p); } };
-      // Fire `created` + TWO concurrent `published` deliveries (simulating Org Webhook + App Webhook at 15:20:20!)
+      const [r1, r2, r3] = await Promise.all([
+        makeRelReq("created", "rel-uuid-created"),
+        makeRelReq("published", "rel-uuid-org-hook"),
+        makeRelReq("published", "rel-uuid-app-hook")
+      ]);
       await Promise.all([
-        workerMod.default.fetch(makeRelReq("created", "rel-uuid-created"), env, ctx1),
-        workerMod.default.fetch(makeRelReq("published", "rel-uuid-org-hook"), env, ctx2),
-        workerMod.default.fetch(makeRelReq("published", "rel-uuid-app-hook"), env, ctx3),
+        workerMod.default.fetch(r1, env, ctx1),
+        workerMod.default.fetch(r2, env, ctx2),
+        workerMod.default.fetch(r3, env, ctx3),
       ]);
       await Promise.all([...ctx1.promises, ...ctx2.promises, ...ctx3.promises]);
 
-      // Count messages per target chat_id: each target channel must receive AT MOST 1 message (never 2 duplicates!)
       const byChat = {};
       for (const s of sent) {
         const cid = String(s.body.chat_id);
@@ -365,4 +422,261 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0", async () => {
     }
   });
 
+  // ============================================================================
+  // MR-XP-BALE-NOTIFY-01: Signed POST /api/xp-award, BaleRouterRPC.notifyXpAward,
+  // 11-Field Rich Persian Card, KV Idempotency & SEC-BR-01 / SEC-BR-02 Hardening
+  // ============================================================================
+
+  it("enforces fail-closed HMAC-SHA256 authentication & replay guard on POST /api/xp-award", async () => {
+    const envNoSecret = { REPO_REGISTRY_KV: createMemoryKV(seed), BALE_BOT_TOKEN_1: "t1" };
+    const sample = buildSampleXpPayload();
+    const resNoSecret = await workerMod.default.fetch(
+      await signXpRequest(workerMod, sample, TEST_XP_SECRET),
+      envNoSecret,
+      { waitUntil() {} }
+    );
+    assert.equal(resNoSecret.status, 503);
+
+    const env = {
+      REPO_REGISTRY_KV: createMemoryKV(seed),
+      XP_AWARD_HMAC_SECRET: TEST_XP_SECRET,
+      BALE_BOT_TOKEN_1: "t1"
+    };
+
+    // Missing signature -> 401
+    const resMissingSig = await workerMod.default.fetch(
+      new Request("https://router.metarang.com/api/xp-award", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sample)
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resMissingSig.status, 401);
+
+    // Invalid signature -> 401
+    const resBadSig = await workerMod.default.fetch(
+      await signXpRequest(workerMod, sample, "wrong-hmac-key"),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resBadSig.status, 401);
+
+    // Expired timestamp (>300s) -> 401
+    const expiredTs = Math.floor(Date.now() / 1000) - 600;
+    const resExpired = await workerMod.default.fetch(
+      await signXpRequest(workerMod, sample, TEST_XP_SECRET, { ts: expiredTs }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resExpired.status, 401);
+
+    // Invalid payload schema -> 400
+    const resBadPayload = await workerMod.default.fetch(
+      await signXpRequest(workerMod, { repo_slug: "web-nextjs", task_uid: "MR-BAD" }, TEST_XP_SECRET),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resBadPayload.status, 400);
+  });
+
+  it("delivers all 6 mandatory + 5 extra fields in Persian plain-text via POST /api/xp-award, supports honors broadcast, and deduplicates retries in KV", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    try {
+      const kv = createMemoryKV(seed);
+      const env = {
+        REPO_REGISTRY_KV: kv,
+        XP_AWARD_HMAC_SECRET: TEST_XP_SECRET,
+        BALE_XP_HONORS_CHAT_ID: "9988776655",
+        BALE_BOT_TOKEN_1: "t1",
+        BALE_BOT_TOKEN_2: "t2",
+        BALE_BOT_TOKEN_3: "t3",
+        FALLBACK_DEV_CHAT_ID: "4812582801"
+      };
+      const payload = buildSampleXpPayload();
+
+      // 1st delivery (signed timestamped HMAC)
+      const req1 = await signXpRequest(workerMod, payload, TEST_XP_SECRET);
+      const res1 = await workerMod.default.fetch(req1, env, { waitUntil() {} });
+      assert.equal(res1.status, 200);
+      const body1 = await res1.json();
+      assert.equal(body1.ok, true);
+      assert.equal(body1.deduplicated, false);
+      assert.equal(body1.chat_id, "5243326621"); // repo:web-nextjs
+      assert.equal(body1.honors_chat_id, "9988776655");
+      assert.equal(body1.honors_delivered, true);
+
+      // Should have sent to repo:web-nextjs group + honors group, with zero parse_mode
+      assert.equal(sent.length, 2);
+      assert.equal(String(sent[0].body.chat_id), "5243326621");
+      assert.equal(String(sent[1].body.chat_id), "9988776655");
+      assert.equal(sent[0].body.parse_mode, undefined);
+
+      const card = sent[0].body.text;
+      // Verify all 6 mandatory fields + 5 high-value extra fields
+      assert.ok(card.includes("عنوان فعالیت تکمیل‌شده:"), "Mandatory 1: activity title label");
+      assert.ok(card.includes(payload.activity_title), "Mandatory 1: activity title text");
+      assert.ok(card.includes("MR-XP-BALE-NOTIFY-01"), "Mandatory 1: Task-UID");
+      assert.ok(card.includes("WORLD-OF-METARANG/web-nextjs"), "Mandatory 1: repo slug");
+      assert.ok(card.includes("+1,125.5 XP"), "Mandatory 2: xp_awarded");
+      assert.ok(card.includes("پایه 900 × Q_exec: 1.25 × γ: 1.25"), "Extra 1: formula breakdown");
+      assert.ok(card.includes("0 دور اصلاح · اعتبار 98.5/100"), "Extra 1: review quality note");
+      assert.ok(card.includes("@hosseinqadiri (Citizen-ID: HM-2000001)"), "Extra 2: specialist & Citizen-ID");
+      assert.ok(card.includes("7,450.5 XP"), "Mandatory 3: cumulative total_xp");
+      assert.ok(card.includes("Principal Engineer / مهندس راهبر"), "Mandatory 4: developer level/tier");
+      assert.ok(card.includes("رتبه #1 از 14"), "Extra 3: organization leaderboard rank");
+      assert.ok(/[▓░]{10}/.test(card), "Extra 4: visual progress bar");
+      assert.ok(card.includes("2,549.5 XP باقی‌مانده"), "Extra 4: remaining XP to next tier");
+      assert.ok(card.includes("19 تسک"), "Mandatory 5: integer delivered_tasks_count");
+      assert.ok(card.includes("مهندسی فرانت‌اند مدرن"), "Extra 5: Persian science branch");
+      assert.ok(card.includes("Modern Frontend Engineering"), "Extra 5: English science branch");
+      assert.ok(card.includes("3,820 XP"), "Extra 5: branch XP");
+      assert.ok(card.includes("https://github.com/WORLD-OF-METARANG/task-hub/blob/main/contributors/profiles/HM-2000001.md"), "Mandatory 6: direct resume URL");
+      assert.ok(card.includes("https://github.com/WORLD-OF-METARANG/web-nextjs/pull/88"), "Mandatory 6: direct PR URL");
+
+      // Verify KV idempotency key persisted
+      assert.ok(kv.store.has(`xp_award_sent:${payload.delivery_id}`));
+
+      // 2nd delivery with identical delivery_id -> deduplicated cleanly, zero extra Bale messages!
+      const req2 = await signXpRequest(workerMod, payload, TEST_XP_SECRET);
+      const res2 = await workerMod.default.fetch(req2, env, { waitUntil() {} });
+      assert.equal(res2.status, 200);
+      const body2 = await res2.json();
+      assert.equal(body2.ok, true);
+      assert.equal(body2.deduplicated, true);
+      assert.equal(sent.length, 2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("delivers XP awards via BaleRouterRPC.notifyXpAward (and fallback resume URL for pending Citizen-ID) + backward-compatible notifyRepo", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    try {
+      const kv = createMemoryKV({}); // empty KV exercises kv-seed.json fallback!
+      const env = {
+        REPO_REGISTRY_KV: kv,
+        BALE_BOT_TOKEN_1: "t1",
+        BALE_BOT_TOKEN_2: "t2",
+        BALE_BOT_TOKEN_3: "t3",
+        FALLBACK_DEV_CHAT_ID: "4812582801"
+      };
+      const rpc = new workerMod.BaleRouterRPC({}, env);
+
+      // Guest/pending Citizen-ID -> graceful task-hub#readme fallback
+      const res = await rpc.notifyXpAward(buildSampleXpPayload({
+        delivery_id: "sso-web:pr-44:MR-XP-GUEST",
+        repo_slug: "sso-web",
+        citizen_id: "HM-PENDING",
+        github_login: "newcomer-dev",
+        total_xp: 450,
+        developer_level: undefined,
+        delivered_tasks_count: 2,
+        resume_url: "",
+        pr_or_issue_url: "https://github.com/WORLD-OF-METARANG/sso-web/pull/44"
+      }));
+      assert.equal(res.ok, true);
+      assert.equal(res.chat_id, "5893559597"); // repo:sso-web from kv-seed fallback
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0].body.text.includes("https://github.com/WORLD-OF-METARANG/task-hub#readme"));
+      assert.ok(sent[0].body.text.includes("Open-Source Pioneer / پیشگام متن‌باز"));
+
+      // Backward-compatible notifyRepo with plain text still routes to target repo group
+      const plainRes = await rpc.notifyRepo("app-reactjs", "پیام ساده سازگار با نسخه قبل", { task_uid: "MR-LEGACY-1" });
+      assert.equal(plainRes.ok, true);
+      assert.equal(plainRes.chat_id, "5619503559");
+      assert.equal(sent.length, 2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("hardens GET /?test=1 behind ADMIN_SYNC_TOKEN and fails closed on missing GITHUB_WEBHOOK_SECRET (SEC-BR-01 & SEC-BR-02)", async () => {
+    const kv = createMemoryKV(seed);
+
+    // GET /?test=1 fails closed (503) when no admin token configured
+    const res503 = await workerMod.default.fetch(
+      new Request("https://router.metarang.com/?test=1"),
+      { REPO_REGISTRY_KV: kv },
+      { waitUntil() {} }
+    );
+    assert.equal(res503.status, 503);
+
+    const env = {
+      REPO_REGISTRY_KV: kv,
+      ADMIN_SYNC_TOKEN: TEST_ADMIN_TOKEN,
+      BALE_BOT_TOKEN_1: "t1"
+    };
+
+    // GET /?test=1 rejects anonymous & wrong Bearer tokens (401)
+    const resAnon = await workerMod.default.fetch(
+      new Request("https://router.metarang.com/?test=1"),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resAnon.status, 401);
+
+    const resWrong = await workerMod.default.fetch(
+      new Request("https://router.metarang.com/?test=1", {
+        headers: { Authorization: "Bearer wrong-admin-token" }
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resWrong.status, 401);
+
+    // GET /?test=1 succeeds (200) with valid ADMIN_SYNC_TOKEN Bearer header
+    const resOk = await workerMod.default.fetch(
+      new Request("https://router.metarang.com/?test=1"),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resOk.status, 401); // sanity check: missing header still 401
+
+    const resAuthed = await workerMod.default.fetch(
+      new Request("https://router.metarang.com/?test=1", {
+        headers: { Authorization: `Bearer ${TEST_ADMIN_TOKEN}` }
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resAuthed.status, 200);
+    const bodyOk = await resAuthed.json();
+    assert.equal(bodyOk.ok, true);
+
+    // GitHub webhook POST / fails closed (503) when GITHUB_WEBHOOK_SECRET is missing
+    const ghNoSecret = await workerMod.default.fetch(
+      new Request("https://router.metarang.com/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-GitHub-Event": "push", "X-GitHub-Delivery": "d-1" },
+        body: JSON.stringify({ repository: { name: "task-hub", owner: { login: "WORLD-OF-METARANG" } } })
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(ghNoSecret.status, 503);
+
+    // GitHub webhook POST / rejects invalid signature (401)
+    const ghBadSig = await workerMod.default.fetch(
+      await signGitHubRequest(workerMod, "https://router.metarang.com/", "push", "d-2", {
+        repository: { name: "task-hub", owner: { login: "WORLD-OF-METARANG" } }
+      }, "wrong-gh-secret"),
+      { ...env, GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET },
+      { waitUntil() {} }
+    );
+    assert.equal(ghBadSig.status, 401);
+  });
 });
