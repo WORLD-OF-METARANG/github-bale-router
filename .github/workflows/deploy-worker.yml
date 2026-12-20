@@ -26,6 +26,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -34,6 +35,21 @@ jobs:
 
       - name: Run router unit tests
         run: npm test
+
+      - name: Check whether kv-seed.json changed
+        id: seed-diff
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            echo "should_sync=true" >> "$GITHUB_OUTPUT"
+            echo "Manual workflow_dispatch detected: enabling diff-only /admin/sync-repos."
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1 && git diff --name-only HEAD~1 HEAD | grep -qx "kv-seed.json"; then
+            echo "should_sync=true" >> "$GITHUB_OUTPUT"
+            echo "kv-seed.json changed in commit diff: enabling diff-only /admin/sync-repos."
+          else
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+            echo "kv-seed.json unchanged: skipping /admin/sync-repos (0 redundant KV writes)."
+          fi
 
       - name: Deploy metarang-github-bale-router to Cloudflare
         id: deploy
@@ -80,7 +96,8 @@ jobs:
             echo "ADMIN_SYNC_TOKEN not provided in secrets; skipping sync."
           fi
 
-      - name: Sync kv-seed.json (40 repos) to /admin/sync-repos
+      - name: Sync kv-seed.json (Diff-Only) to /admin/sync-repos
+        if: steps.seed-diff.outputs.should_sync == 'true'
         env:
           ROUTER_WORKER_URL: ${{ vars.ROUTER_WORKER_URL || secrets.ROUTER_WORKER_URL || steps.deploy.outputs.worker_url }}
           ADMIN_SYNC_TOKEN: ${{ secrets.ADMIN_SYNC_TOKEN }}
@@ -97,4 +114,4 @@ jobs:
             -H "Content-Type: application/json" \
             --data-binary @kv-seed.json
           echo ""
-          echo "Successfully synced kv-seed.json to ${TARGET_URL}/admin/sync-repos."
+          echo "Successfully ran diff-only sync for kv-seed.json to ${TARGET_URL}/admin/sync-repos."
