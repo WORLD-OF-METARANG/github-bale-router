@@ -46,8 +46,14 @@ jobs:
             echo "::error::CLOUDFLARE_API_TOKEN secret is required to deploy metarang-github-bale-router."
             exit 1
           fi
-          DEPLOY_OUT=$(npx --yes wrangler@3 deploy 2>&1)
+          set +e
+          DEPLOY_OUT=$(npx --yes wrangler@4 deploy 2>&1)
+          DEPLOY_EXIT=$?
+          set -e
           printf '%s\n' "$DEPLOY_OUT"
+          if [ "$DEPLOY_EXIT" -ne 0 ]; then
+            exit "$DEPLOY_EXIT"
+          fi
           WORKER_URL=$(printf '%s\n' "$DEPLOY_OUT" | grep -oE 'https://[a-zA-Z0-9._-]+\.workers\.dev' | head -n1 || true)
           if [ -n "$WORKER_URL" ]; then
             echo "worker_url=$WORKER_URL" >> "$GITHUB_OUTPUT"
@@ -62,13 +68,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${XP_AWARD_HMAC_SECRET:-}" ]; then
-            printf '%s' "$XP_AWARD_HMAC_SECRET" | npx --yes wrangler@3 secret put XP_AWARD_HMAC_SECRET
+            printf '%s' "$XP_AWARD_HMAC_SECRET" | npx --yes wrangler@4 secret put XP_AWARD_HMAC_SECRET
             echo "Synced XP_AWARD_HMAC_SECRET to Cloudflare Worker."
           else
             echo "XP_AWARD_HMAC_SECRET not provided in secrets; skipping sync."
           fi
           if [ -n "${ADMIN_SYNC_TOKEN:-}" ]; then
-            printf '%s' "$ADMIN_SYNC_TOKEN" | npx --yes wrangler@3 secret put ADMIN_SYNC_TOKEN
+            printf '%s' "$ADMIN_SYNC_TOKEN" | npx --yes wrangler@4 secret put ADMIN_SYNC_TOKEN
             echo "Synced ADMIN_SYNC_TOKEN to Cloudflare Worker."
           else
             echo "ADMIN_SYNC_TOKEN not provided in secrets; skipping sync."
