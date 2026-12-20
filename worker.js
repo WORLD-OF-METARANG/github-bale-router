@@ -379,6 +379,12 @@ export default {
       return handleXpAwardWebhook(request, env);
     }
 
+    // 3b. Signed HMAC-SHA256 Per-Specialist Historical Dossier Summary Endpoint (MR-RESUME-PILOT-01)
+    // POST /api/historical-specialist-summary (Header: X-MetaRang-Signature-256: sha256=<hex>)
+    if (request.method === "POST" && url.pathname === "/api/historical-specialist-summary") {
+      return handleHistoricalSpecialistSummaryWebhook(request, env);
+    }
+
     // 4. GitHub Organization Webhook Endpoint
     if (request.method !== "POST") {
       return jsonResponse({ status: "ok", service: "WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0" }, 200);
@@ -2276,6 +2282,349 @@ async function handleXpAwardWebhook(request, env) {
 
 /**
  * ==============================================================================
+ * PER-SPECIALIST HISTORICAL DOSSIER BALE CARD (`MR-RESUME-PILOT-01`)
+ * ==============================================================================
+ */
+const HIST_SUMMARY_IDEMPOTENCY_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
+
+function formatSignedXpNumber(val) {
+  const num = Math.round((Number(val) || 0) * 10) / 10;
+  if (num > 0) return `+${formatXpNumber(num)}`;
+  if (num < 0) return `-${formatXpNumber(Math.abs(num))}`;
+  return "0";
+}
+
+function resolveHistoricalProfileUrl(citizenId, githubLogin, providedUrl) {
+  const cid = String(citizenId || "").trim().toUpperCase();
+  const cleanLogin = String(githubLogin || "unknown").replace(/^@/, "").trim();
+  if (providedUrl && /^https:\/\/github\.com\/WORLD-OF-METARANG\/task-hub\//i.test(String(providedUrl))) {
+    return String(providedUrl).trim();
+  }
+  if (isValidCitizenId(cid)) {
+    return `https://github.com/${ALLOWED_ORG}/task-hub/blob/main/contributors/profiles/${cid}.md`;
+  }
+  return `https://github.com/${ALLOWED_ORG}/task-hub/blob/main/contributors/profiles/unclaimed/${cleanLogin}.md`;
+}
+
+function validateAndNormalizeHistoricalSpecialistPayload(rawPayload) {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    return { ok: false, errors: ["Payload must be a JSON object"] };
+  }
+  const errors = [];
+  const repoSlug = String(rawPayload.repo_slug || rawPayload.target_repo || "")
+    .replace(/^WORLD-OF-METARANG\//i, "")
+    .trim();
+  if (!repoSlug) errors.push("repo_slug is required");
+
+  const githubLogin = String(rawPayload.github_login || rawPayload.github || "")
+    .replace(/^@/, "")
+    .trim();
+  if (!githubLogin) errors.push("github_login is required");
+
+  const mergedPrCount = Number(rawPayload.merged_pr_count ?? 0);
+  const directPushCount = Number(rawPayload.direct_push_count ?? 0);
+  if (!Number.isInteger(mergedPrCount) || mergedPrCount < 0) {
+    errors.push("merged_pr_count must be a non-negative integer");
+  }
+  if (!Number.isInteger(directPushCount) || directPushCount < 0) {
+    errors.push("direct_push_count must be a non-negative integer");
+  }
+
+  const mergedPrXp = Number(rawPayload.merged_pr_xp ?? 0);
+  const directPushRawXp = Number(rawPayload.direct_push_raw_xp ?? 0);
+  const directPushXp = Number(rawPayload.direct_push_xp ?? 0);
+  if (!Number.isFinite(mergedPrXp) || mergedPrXp < 0) errors.push("merged_pr_xp must be non-negative");
+  if (!Number.isFinite(directPushRawXp) || directPushRawXp < 0) errors.push("direct_push_raw_xp must be non-negative");
+  if (!Number.isFinite(directPushXp) || directPushXp < 0) errors.push("direct_push_xp must be non-negative");
+
+  const incidentsCount = Number(rawPayload.incidents_count ?? 0);
+  const previewMissCount = Number(rawPayload.preview_miss_count ?? 0);
+  if (!Number.isInteger(incidentsCount) || incidentsCount < 0) {
+    errors.push("incidents_count must be a non-negative integer");
+  }
+  if (!Number.isInteger(previewMissCount) || previewMissCount < 0) {
+    errors.push("preview_miss_count must be a non-negative integer");
+  }
+
+  const cumulativeNetXp = Number(rawPayload.cumulative_net_xp);
+  if (!Number.isFinite(cumulativeNetXp)) {
+    errors.push("cumulative_net_xp must be a finite number (may be negative)");
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const citizenIdRaw = String(rawPayload.citizen_id || "").trim().toUpperCase();
+  const isClaimed = isValidCitizenId(citizenIdRaw);
+  const citizenId = isClaimed ? citizenIdRaw : "PENDING_CITIZEN_ID";
+  const isUnclaimed = !isClaimed;
+
+  const historicalDeliveriesCount = Number.isInteger(Number(rawPayload.historical_deliveries_count))
+    ? Number(rawPayload.historical_deliveries_count)
+    : mergedPrCount + directPushCount;
+  const historicalXp = Number.isFinite(Number(rawPayload.historical_xp))
+    ? Math.round(Number(rawPayload.historical_xp) * 10) / 10
+    : Math.round((mergedPrXp + directPushXp) * 10) / 10;
+
+  const rawIncXp = Number(rawPayload.incidents_xp ?? 0);
+  const incidentsXp = Math.round((rawIncXp > 0 ? -rawIncXp : rawIncXp) * 10) / 10;
+  const rawPmXp = Number(rawPayload.preview_miss_xp ?? 0);
+  const previewMissXp = Math.round((rawPmXp > 0 ? -rawPmXp : rawPmXp) * 10) / 10;
+  const totalPenaltyXp = Number.isFinite(Number(rawPayload.total_penalty_xp))
+    ? Math.round((Number(rawPayload.total_penalty_xp) > 0 ? -Number(rawPayload.total_penalty_xp) : Number(rawPayload.total_penalty_xp)) * 10) / 10
+    : Math.round((incidentsXp + previewMissXp) * 10) / 10;
+
+  const liveTaskHubXp = Math.round((Number(rawPayload.live_task_hub_xp) || 0) * 10) / 10;
+  const assignedBugIssuesCount = Number.isInteger(Number(rawPayload.assigned_bug_issues_count)) && Number(rawPayload.assigned_bug_issues_count) >= 0
+    ? Number(rawPayload.assigned_bug_issues_count)
+    : incidentsCount;
+  const forgivenessPct = Number.isFinite(Number(rawPayload.self_remediation_forgiveness_pct))
+    ? Number(rawPayload.self_remediation_forgiveness_pct)
+    : 75;
+
+  const netRounded = Math.round(cumulativeNetXp * 10) / 10;
+  const tier = netRounded < 0
+    ? { developer_level: "⚠️ Remediation Required / نیازمند جبران", tier_slug: "Remediation_Required" }
+    : resolveDeveloperTier(netRounded);
+  const leaderboardRank = Number.isInteger(Number(rawPayload.leaderboard_rank)) && Number(rawPayload.leaderboard_rank) > 0
+    ? Number(rawPayload.leaderboard_rank)
+    : 1;
+  const totalContributors = Number.isInteger(Number(rawPayload.total_contributors)) && Number(rawPayload.total_contributors) >= leaderboardRank
+    ? Number(rawPayload.total_contributors)
+    : leaderboardRank;
+
+  const idempotencyKey = `hist_summary_sent:${repoSlug.toLowerCase()}:${githubLogin.toLowerCase()}`;
+
+  return {
+    ok: true,
+    data: {
+      schema_version: String(rawPayload.schema_version || "1.0.0"),
+      idempotency_key: idempotencyKey,
+      repo_slug: repoSlug,
+      github_login: githubLogin,
+      citizen_id: citizenId,
+      is_unclaimed: isUnclaimed,
+      historical_deliveries_count: historicalDeliveriesCount,
+      merged_pr_count: mergedPrCount,
+      merged_pr_xp: Math.round(mergedPrXp * 10) / 10,
+      direct_push_count: directPushCount,
+      direct_push_raw_xp: Math.round(directPushRawXp * 10) / 10,
+      direct_push_xp: Math.round(directPushXp * 10) / 10,
+      historical_xp: historicalXp,
+      live_task_hub_xp: liveTaskHubXp,
+      incidents_count: incidentsCount,
+      incidents_xp: incidentsXp,
+      preview_miss_count: previewMissCount,
+      preview_miss_xp: previewMissXp,
+      total_penalty_xp: totalPenaltyXp,
+      assigned_bug_issues_count: assignedBugIssuesCount,
+      self_remediation_forgiveness_pct: forgivenessPct,
+      cumulative_net_xp: netRounded,
+      developer_level: String(rawPayload.developer_level || tier.developer_level),
+      tier_slug: String(rawPayload.tier_slug || tier.tier_slug),
+      leaderboard_rank: leaderboardRank,
+      total_contributors: totalContributors,
+      resume_url: resolveHistoricalProfileUrl(citizenId, githubLogin, rawPayload.resume_url),
+    },
+  };
+}
+
+function formatHistoricalSpecialistCard(rawPayload, repoConfig = {}, nowDate = new Date()) {
+  const normalized = rawPayload && rawPayload.idempotency_key
+    ? rawPayload
+    : validateAndNormalizeHistoricalSpecialistPayload(rawPayload).data || rawPayload;
+  const projectTitleFa = repoConfig.project_title_fa || normalized.repo_title_fa || normalized.repo_slug;
+  const timeFa = formatJalaliDateTime(nowDate);
+  const cidDisplay = normalized.is_unclaimed
+    ? "در انتظار ثبت شناسه شهروندی — پروفایل Unclaimed"
+    : normalized.citizen_id;
+
+  const lines = [
+    `📋 کارنامه جامع تاریخی و پاسخگویی مهندسی متخصص | ${projectTitleFa}`,
+    "━━━━━━━━━━━━━━━━━━━━",
+    `🏛 مخزن پایلوت: ${ALLOWED_ORG}/${normalized.repo_slug}`,
+    `👤 متخصص: @${normalized.github_login} | شناسه شهروندی: ${cidDisplay}`,
+    `📦 تحویل‌های تاریخی تاییدشده (${normalized.historical_deliveries_count} مورد): +${formatXpNumber(normalized.historical_xp)} XP`,
+    `  ▫️ پول‌ریکوئست‌های مرج‌شده (100%): ${normalized.merged_pr_count} مورد ← +${formatXpNumber(normalized.merged_pr_xp)} XP`,
+    `  ▫️ پوش مستقیم روی main (50%): ${normalized.direct_push_count} مورد ← +${formatXpNumber(normalized.direct_push_xp)} XP (۵۰٪ از ${formatXpNumber(normalized.direct_push_raw_xp)} XP پایه)`,
+    `⚖️ کارنامه پاسخگویی و خطاهای فنی (GOV-PROTO-2026-001): ${formatSignedXpNumber(normalized.total_penalty_xp)} XP`,
+    `  ▫️ خطاهای مهندسی منتسب (Author Incidents): ${normalized.incidents_count} مورد (${formatSignedXpNumber(normalized.incidents_xp)} XP)`,
+    `  ▫️ مسئولیت بازبینی/مرج (Preview Miss 33%): ${normalized.preview_miss_count} مورد (${formatSignedXpNumber(normalized.preview_miss_xp)} XP)`,
+  ];
+
+  if (normalized.incidents_count > 0 || normalized.assigned_bug_issues_count > 0) {
+    lines.push(
+      `  🛡️ بخشودگی خوداصلاحی (${normalized.self_remediation_forgiveness_pct}% Self-Remediated): با رفع ${normalized.assigned_bug_issues_count} باگ منتسب‌شده همراه با تست رگرسیون و عبور از ۴ گیت CI، ${normalized.self_remediation_forgiveness_pct}٪ از جریمه بخشوده شده و نشان Self-Remediated ثبت می‌شود.`
+    );
+  } else {
+    lines.push("  ✅ بدون خطای منتسب باز در این مخزن (سازوکار 75% Self-Remediated فعال است).");
+  }
+
+  lines.push(
+    `💎 تراز خالص کل XP در ${ALLOWED_ORG}: ${formatSignedXpNumber(normalized.cumulative_net_xp)} XP (زنده: +${formatXpNumber(normalized.live_task_hub_xp)} | تاریخی: +${formatXpNumber(normalized.historical_xp)} | جرائم فعال: ${formatSignedXpNumber(normalized.total_penalty_xp)})`,
+    `🎖 سطح تخصصی و رتبه فعلی: ${normalized.developer_level} | رتبه #${normalized.leaderboard_rank} از ${normalized.total_contributors}`,
+    "━━━━━━━━━━━━━━━━━━━━",
+    `📘 لینک مستقیم رزومه گیت‌هاب: ${normalized.resume_url}`
+  );
+
+  if (normalized.is_unclaimed) {
+    lines.push(
+      "🪪 راهنمای اتصال خودکار رزومه: با مرج اولین PR شامل Citizen-ID: HM-XXXXXXX، پروفایل Unclaimed شما به‌صورت خودکار به رزومه رسمی متصل می‌شود."
+    );
+  }
+  lines.push(`🕒 زمان ثبت: ${timeFa}`);
+  return lines.join("\n");
+}
+
+async function deliverHistoricalSpecialistSummary(rawPayload, env, options = {}) {
+  const validated = validateAndNormalizeHistoricalSpecialistPayload(rawPayload);
+  if (!validated.ok) {
+    return {
+      ok: false,
+      status: 400,
+      error: "INVALID_HISTORICAL_SUMMARY_PAYLOAD",
+      details: validated.errors,
+    };
+  }
+
+  const data = validated.data;
+  const repoConfig = await resolveRepoConfig(data.repo_slug, env);
+  const targetChatId = String(repoConfig.team_chat_id || (env && env.FALLBACK_DEV_CHAT_ID) || "4812582801").trim();
+  const idempotencyKey = data.idempotency_key;
+
+  const lockMap = getXpIdempotencyLockMap(env);
+  const nowMs = Date.now();
+  for (const [k, exp] of lockMap.entries()) {
+    if (exp <= nowMs) lockMap.delete(k);
+  }
+  if (lockMap.has(idempotencyKey)) {
+    return {
+      ok: true,
+      status: 200,
+      deduplicated: true,
+      idempotency_key: idempotencyKey,
+      repo_slug: data.repo_slug,
+      github_login: data.github_login,
+      chat_id: targetChatId,
+    };
+  }
+
+  if (env && env.REPO_REGISTRY_KV) {
+    try {
+      const existing = await env.REPO_REGISTRY_KV.get(idempotencyKey);
+      if (existing) {
+        lockMap.set(idempotencyKey, nowMs + HIST_SUMMARY_IDEMPOTENCY_TTL_SEC * 1000);
+        return {
+          ok: true,
+          status: 200,
+          deduplicated: true,
+          idempotency_key: idempotencyKey,
+          repo_slug: data.repo_slug,
+          github_login: data.github_login,
+          chat_id: targetChatId,
+        };
+      }
+    } catch {}
+  }
+
+  lockMap.set(idempotencyKey, nowMs + HIST_SUMMARY_IDEMPOTENCY_TTL_SEC * 1000);
+
+  const cardText = formatHistoricalSpecialistCard(data, repoConfig);
+  const primaryRes = await sendWithThreeBotPool(targetChatId, cardText, env, {
+    repoName: data.repo_slug,
+    eventType: "historical_specialist_summary",
+    deliveryId: idempotencyKey,
+  });
+
+  if (!primaryRes || !primaryRes.ok) {
+    lockMap.delete(idempotencyKey);
+    return {
+      ok: false,
+      status: 502,
+      error: "BALE_DELIVERY_FAILED",
+      idempotency_key: idempotencyKey,
+      repo_slug: data.repo_slug,
+      github_login: data.github_login,
+      chat_id: targetChatId,
+      details: primaryRes?.errors || [],
+    };
+  }
+
+  // Strictly 1 KV idempotency write: hist_summary_sent:<repo_slug>:<github_login>
+  if (env && env.REPO_REGISTRY_KV) {
+    try {
+      await env.REPO_REGISTRY_KV.put(
+        idempotencyKey,
+        JSON.stringify({
+          idempotency_key: idempotencyKey,
+          repo_slug: data.repo_slug,
+          github_login: data.github_login,
+          citizen_id: data.citizen_id,
+          chat_id: targetChatId,
+          sent_at: new Date().toISOString(),
+        }),
+        { expirationTtl: HIST_SUMMARY_IDEMPOTENCY_TTL_SEC }
+      );
+    } catch {}
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    deduplicated: false,
+    idempotency_key: idempotencyKey,
+    repo_slug: data.repo_slug,
+    github_login: data.github_login,
+    chat_id: targetChatId,
+    bot: primaryRes.bot || null,
+  };
+}
+
+async function handleHistoricalSpecialistSummaryWebhook(request, env) {
+  const hmacSecret = String(
+    (env && (env.XP_AWARD_HMAC_SECRET || env.XP_NOTIFY_HMAC_SECRET || env.GITHUB_WEBHOOK_SECRET)) || ""
+  ).trim();
+  if (!hmacSecret) {
+    return jsonResponse({ ok: false, error: "XP_AWARD_HMAC_SECRET_NOT_CONFIGURED" }, 503);
+  }
+
+  const signatureHeader = request.headers.get("X-MetaRang-Signature-256") || "";
+  if (!signatureHeader) {
+    return jsonResponse({ ok: false, error: "MISSING_SIGNATURE" }, 401);
+  }
+
+  const rawBody = await request.text();
+  const timestampHeader = (request.headers.get("X-MetaRang-Timestamp") || "").trim();
+  let signingInput = rawBody;
+
+  if (timestampHeader) {
+    const tsSec = Number(timestampHeader);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > XP_AWARD_TIMESTAMP_SKEW_SEC) {
+      return jsonResponse({ ok: false, error: "INVALID_OR_EXPIRED_TIMESTAMP" }, 401);
+    }
+    signingInput = `${timestampHeader}.${rawBody}`;
+  }
+
+  const valid = await verifyGitHubSignature(signingInput, signatureHeader, hmacSecret);
+  if (!valid) {
+    return jsonResponse({ ok: false, error: "INVALID_HMAC_SIGNATURE" }, 401);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return jsonResponse({ ok: false, error: "INVALID_JSON_PAYLOAD" }, 400);
+  }
+
+  const result = await deliverHistoricalSpecialistSummary(payload, env, { transport: "http" });
+  return jsonResponse(result, result.status || (result.ok ? 200 : 500));
+}
+
+/**
+ * ==============================================================================
  * CRYPTO & TEXT SANITIZATION HELPERS
  * ==============================================================================
  */
@@ -2378,6 +2727,10 @@ export class BaleRouterRPC extends WorkerEntrypoint {
     return deliverXpAwardNotification(payload, this.env, { transport: "rpc" });
   }
 
+  async notifyHistoricalSpecialistSummary(payload = {}) {
+    return deliverHistoricalSpecialistSummary(payload, this.env, { transport: "rpc" });
+  }
+
   async notifyRepo(repoName, text, meta = {}) {
     if (meta && meta.xp_payload) {
       return this.notifyXpAward({ repo_slug: repoName, ...meta.xp_payload });
@@ -2472,6 +2825,9 @@ export {
   formatXpAwardCard,
   validateAndNormalizeXpPayload,
   deliverXpAwardNotification,
+  formatHistoricalSpecialistCard,
+  validateAndNormalizeHistoricalSpecialistPayload,
+  deliverHistoricalSpecialistSummary,
   resolveDeveloperTier,
   buildProgressBar,
   KV_SEED_FALLBACK,

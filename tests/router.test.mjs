@@ -823,4 +823,195 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
     assert.equal(json2.skipped_unchanged_keys, Object.keys(seed).length - 1);
     assert.deepEqual(putKeys, ["repo:shared-sdk"]);
   });
+
+  // ============================================================================
+  // MR-RESUME-PILOT-01: Per-Specialist Historical Dossier Bale Card
+  // ============================================================================
+
+  it("formats claimed, unclaimed, and negative-net-XP Persian specialist summary cards with zero parse_mode", () => {
+    const unclaimedCard = workerMod.formatHistoricalSpecialistCard(
+      {
+        repo_slug: "web-nextjs",
+        github_login: "warchief98",
+        citizen_id: "PENDING_CITIZEN_ID",
+        merged_pr_count: 37,
+        merged_pr_xp: 19300,
+        direct_push_count: 0,
+        direct_push_raw_xp: 0,
+        direct_push_xp: 0,
+        live_task_hub_xp: 0,
+        incidents_count: 3,
+        incidents_xp: -1150,
+        preview_miss_count: 0,
+        preview_miss_xp: 0,
+        assigned_bug_issues_count: 2,
+        cumulative_net_xp: 18150,
+        leaderboard_rank: 3,
+        total_contributors: 9,
+      },
+      seed["repo:web-nextjs"]
+    );
+    assert.ok(unclaimedCard.includes("وب‌سایت و پرتال عمومی متارنگ (Next.js)"));
+    assert.ok(unclaimedCard.includes("@warchief98"));
+    assert.ok(unclaimedCard.includes("در انتظار ثبت شناسه شهروندی — پروفایل Unclaimed"));
+    assert.ok(unclaimedCard.includes("+19,300 XP"));
+    assert.ok(unclaimedCard.includes("-1,150 XP"));
+    assert.ok(unclaimedCard.includes("75% Self-Remediated"));
+    assert.ok(unclaimedCard.includes("+18,150 XP"));
+    assert.ok(unclaimedCard.includes("contributors/profiles/unclaimed/warchief98.md"));
+
+    const negCard = workerMod.formatHistoricalSpecialistCard(
+      {
+        repo_slug: "web-nextjs",
+        github_login: "negdev",
+        citizen_id: "HM-2000099",
+        merged_pr_count: 0,
+        merged_pr_xp: 0,
+        direct_push_count: 1,
+        direct_push_raw_xp: 350,
+        direct_push_xp: 175,
+        live_task_hub_xp: 0,
+        incidents_count: 1,
+        incidents_xp: -400,
+        preview_miss_count: 1,
+        preview_miss_xp: -132,
+        cumulative_net_xp: -357,
+        leaderboard_rank: 9,
+        total_contributors: 9,
+      },
+      seed["repo:web-nextjs"]
+    );
+    assert.ok(negCard.includes("HM-2000099"));
+    assert.ok(negCard.includes("۵۰٪ از 350 XP پایه"));
+    assert.ok(negCard.includes("-357 XP"));
+    assert.ok(negCard.includes("Remediation Required"));
+    assert.ok(negCard.includes("contributors/profiles/HM-2000099.md"));
+  });
+
+  it("enforces fail-closed HMAC auth, routes to repo:web-nextjs (5243326621), writes strictly 1 KV key, and deduplicates retries on POST /api/historical-specialist-summary & RPC", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    try {
+      const samplePayload = {
+        repo_slug: "web-nextjs",
+        github_login: "theAwmin",
+        citizen_id: "HM-2000007",
+        merged_pr_count: 70,
+        merged_pr_xp: 32000,
+        direct_push_count: 92,
+        direct_push_raw_xp: 28550,
+        direct_push_xp: 14275,
+        live_task_hub_xp: 7030,
+        incidents_count: 7,
+        incidents_xp: -2450,
+        preview_miss_count: 2,
+        preview_miss_xp: -181.5,
+        assigned_bug_issues_count: 7,
+        cumulative_net_xp: 50673.5,
+        leaderboard_rank: 2,
+        total_contributors: 9,
+      };
+
+      const signHistReq = async (bodyObj, secret = TEST_XP_SECRET, ts = Math.floor(Date.now() / 1000)) => {
+        const raw = JSON.stringify(bodyObj);
+        const sigHex = await workerMod.computeHmacSha256Hex(`${ts}.${raw}`, secret);
+        return new Request("https://router.metarang.com/api/historical-specialist-summary", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-MetaRang-Timestamp": String(ts),
+            "X-MetaRang-Signature-256": `sha256=${sigHex}`,
+          },
+          body: raw,
+        });
+      };
+
+      // Fail closed (503) without secret
+      const res503 = await workerMod.default.fetch(
+        await signHistReq(samplePayload),
+        { REPO_REGISTRY_KV: createMemoryKV(seed), BALE_BOT_TOKEN_1: "t1" },
+        { waitUntil() {} }
+      );
+      assert.equal(res503.status, 503);
+
+      const putKeys = [];
+      const baseKv = createMemoryKV(seed);
+      const trackedKv = {
+        store: baseKv.store,
+        async get(k) { return baseKv.get(k); },
+        async put(k, v, opts) { putKeys.push(k); return baseKv.put(k, v, opts); },
+      };
+      const env = {
+        REPO_REGISTRY_KV: trackedKv,
+        XP_AWARD_HMAC_SECRET: TEST_XP_SECRET,
+        BALE_BOT_TOKEN_1: "t1",
+        BALE_BOT_TOKEN_2: "t2",
+        BALE_BOT_TOKEN_3: "t3",
+        FALLBACK_DEV_CHAT_ID: "4812582801",
+      };
+
+      // Bad signature -> 401
+      const resBadSig = await workerMod.default.fetch(
+        await signHistReq(samplePayload, "wrong-secret"),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(resBadSig.status, 401);
+
+      // 1st valid HTTP POST -> delivers to repo:web-nextjs (5243326621) with 0 parse_mode and strictly 1 KV write!
+      const res1 = await workerMod.default.fetch(
+        await signHistReq(samplePayload),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(res1.status, 200);
+      const body1 = await res1.json();
+      assert.equal(body1.ok, true);
+      assert.equal(body1.deduplicated, false);
+      assert.equal(body1.chat_id, "5243326621");
+      assert.equal(body1.idempotency_key, "hist_summary_sent:web-nextjs:theawmin");
+      assert.deepEqual(putKeys, ["hist_summary_sent:web-nextjs:theawmin"]);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].body.parse_mode, undefined);
+      assert.ok(sent[0].body.text.includes("وب‌سایت و پرتال عمومی متارنگ (Next.js)"));
+      assert.ok(sent[0].body.text.includes("HM-2000007"));
+      assert.ok(sent[0].body.text.includes("-181.5 XP"));
+
+      // 2nd identical HTTP POST -> deduplicated cleanly with 0 extra sends & 0 extra KV writes!
+      const res2 = await workerMod.default.fetch(
+        await signHistReq(samplePayload),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(res2.status, 200);
+      const body2 = await res2.json();
+      assert.equal(body2.deduplicated, true);
+      assert.equal(sent.length, 1);
+      assert.equal(putKeys.length, 1);
+
+      // BaleRouterRPC.notifyHistoricalSpecialistSummary for a second specialist
+      const rpc = new workerMod.BaleRouterRPC({}, env);
+      const rpcRes = await rpc.notifyHistoricalSpecialistSummary({
+        ...samplePayload,
+        github_login: "parsabr80",
+        citizen_id: "PENDING_CITIZEN_ID",
+        cumulative_net_xp: 3650,
+      });
+      assert.equal(rpcRes.ok, true);
+      assert.equal(rpcRes.deduplicated, false);
+      assert.equal(rpcRes.chat_id, "5243326621");
+      assert.equal(sent.length, 2);
+      assert.deepEqual(putKeys, [
+        "hist_summary_sent:web-nextjs:theawmin",
+        "hist_summary_sent:web-nextjs:parsabr80",
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
