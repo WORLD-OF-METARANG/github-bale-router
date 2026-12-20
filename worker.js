@@ -584,9 +584,9 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
 
     // B) Central Main PRs Channel (6245759076) when base.ref === 'main'
     if (baseBranch === "main") {
-      const labels = (pr.labels || []).map((l) => l.name).join("، ") || "بدون برچسب";
-      const reviewers = (pr.requested_reviewers || []).map((r) => r.login).join("، ") || "تعیین نشده";
-      const assignees = (pr.assignees || []).map((a) => a.login).join("، ") || "تعیین نشده";
+      const labels = (pr.labels || []).map((l) => l.name).join("، ") || "در حال برچسب‌گذاری خودکار (Governance Bot)";
+      const reviewersLine = formatPrReviewersLine(pr);
+      const assignees = (pr.assignees || []).map((a) => a.login).join("، ") || `${prAuthor} (پیشنهاد خودکار)`;
       const bodyPreview = cleanSnippet(pr.body || "", 1200) || "توضیحی ثبت نشده است.";
 
       const centralLines = [
@@ -611,7 +611,7 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
         `▫️ تغییرات خطوط: (+${pr.additions ?? 0} اضافه / -${pr.deletions ?? 0} حذف)`,
         `🏷 برچسب‌ها: ${labels}`,
         `👨‍💻 مسئولان: ${assignees}`,
-        `👀 داوران (Reviewers): ${reviewers}`,
+        `👀 داوران (Reviewers): ${reviewersLine}`,
         ``,
         `📝 شرح تغییرات و توضیحات:`,
         bodyPreview,
@@ -850,16 +850,35 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     if (!reviewBody) return;
 
     const pr = payload.pull_request || {};
+    const reviewState = (review.state || "").toLowerCase();
     const stateMap = {
       approved: "✅ تایید شد",
       changes_requested: "🛠️ درخواست اصلاح کد",
       commented: "💬 ثبت نظر بررسی"
     };
-    const verdict = stateMap[(review.state || "").toLowerCase()] || review.state;
+    const verdict = stateMap[reviewState] || review.state;
     const reviewUrl = review.html_url || pr.html_url;
+    const isArbitrationVeto =
+      reviewState === "changes_requested" &&
+      (reviewBody.includes("METARANG-ARBITRATION-VETO") || reviewBody.includes("governance-arbitration-quorum"));
 
-    if (isBotSender) {
-      // Automated bot review pings suppressed in workgroups
+    if (isBotSender && isArbitrationVeto) {
+      const vetoCard = formatArbitrationVetoCard({
+        repo_slug: repoName,
+        project_title_fa: projectName,
+        pr_number: pr.number,
+        pr_title: pr.title || "",
+        pr_author: pr.user?.login || "unknown",
+        pr_url: reviewUrl || pr.html_url || repoUrl,
+        verdict: "VETO",
+        veto_arbiters: extractVetoArbitersFromBody(reviewBody),
+        reasons: [cleanSnippet(reviewBody, 550)],
+        time_fa: timeFa,
+      });
+      queueMessage(teamChatId, vetoCard);
+      queueMessage(CENTRAL_CHANNELS.MAIN_PRS, vetoCard);
+    } else if (isBotSender) {
+      // Routine automated bot review pings suppressed in workgroups
     } else {
       const shortReview = cleanSnippet(reviewBody, 500);
       const msg = [
@@ -874,6 +893,31 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
       ].join("\n");
       queueMessage(teamChatId, msg);
     }
+  }
+
+  else if (
+    eventType === "check_run" &&
+    payload.action === "completed" &&
+    String(payload.check_run?.name || "") === "governance-arbitration-quorum" &&
+    String(payload.check_run?.conclusion || "").toLowerCase() === "failure"
+  ) {
+    const cr = payload.check_run || {};
+    const linkedPr = Array.isArray(cr.pull_requests) && cr.pull_requests.length ? cr.pull_requests[0] : {};
+    const summaryText = String(cr.output?.summary || cr.output?.title || "");
+    const vetoCard = formatArbitrationVetoCard({
+      repo_slug: repoName,
+      project_title_fa: projectName,
+      pr_number: linkedPr.number || 0,
+      pr_title: cr.output?.title || `Check Run #${cr.id || ""}`,
+      pr_author: payload.sender?.login || "contributor",
+      pr_url: cr.html_url || repoUrl,
+      verdict: "VETO",
+      veto_arbiters: extractVetoArbitersFromBody(summaryText),
+      reasons: [cleanSnippet(summaryText || "یک یا چند داور کنترل‌پلین رأی VETO ثبت کرده‌اند.", 550)],
+      time_fa: timeFa,
+    });
+    queueMessage(teamChatId, vetoCard);
+    queueMessage(CENTRAL_CHANNELS.MAIN_PRS, vetoCard);
   }
 
   // ----------------------------------------------------------------------------
@@ -2821,6 +2865,117 @@ export class BaleRouterRPC extends WorkerEntrypoint {
 
     return { ok: true, task_uid: taskUid, mirrored_count: items.length, notified_chats: deliveredChats };
   }
+
+  async notifyArbitrationVerdict(payload = {}) {
+    const cleanRepo = String(payload.repo_slug || payload.repo || "task-hub").replace(/^WORLD-OF-METARANG\//i, "").trim();
+    const cfg = await resolveRepoConfig(cleanRepo || "task-hub", this.env);
+    const chatId = cfg.team_chat_id || this.env.FALLBACK_DEV_CHAT_ID;
+    const verdict = String(payload.verdict || "VETO").toUpperCase();
+    const timeFa = formatJalaliDateTime(new Date());
+    const card = formatArbitrationVetoCard({
+      repo_slug: cleanRepo || "task-hub",
+      project_title_fa: cfg.project_title_fa || cleanRepo,
+      pr_number: payload.pr_number || 0,
+      pr_title: payload.pr_title || "",
+      pr_author: payload.pr_author || "contributor",
+      pr_url: payload.pr_url || `https://github.com/WORLD-OF-METARANG/${cleanRepo}`,
+      verdict,
+      approved_count: payload.approved_count,
+      veto_count: payload.veto_count,
+      veto_arbiters: payload.veto_arbiters || [],
+      reasons: payload.reasons || [],
+      time_fa: timeFa,
+    });
+    const deliveryKey = `arb:${cleanRepo}:${payload.pr_number || 0}:${verdict}`;
+    await sendWithThreeBotPool(chatId, card, this.env, {
+      repoName: cleanRepo || "task-hub",
+      eventType: "governance_arbitration_veto",
+      deliveryId: deliveryKey,
+    });
+    if (verdict === "VETO") {
+      await sendWithThreeBotPool(CENTRAL_CHANNELS.MAIN_PRS, card, this.env, {
+        repoName: cleanRepo || "task-hub",
+        eventType: "governance_arbitration_veto_central",
+        deliveryId: deliveryKey,
+      });
+    }
+    return { ok: true, verdict, repo: cleanRepo, chat_id: chatId };
+  }
+}
+
+const GOVERNANCE_COUNCIL_LABEL_FA = "🤖 شورای داوری حاکمیتی (5 داور کنترل‌پلین)";
+
+function extractVetoArbitersFromBody(text = "") {
+  const matches = [...String(text || "").matchAll(/arbiter:[a-z0-9-]+/gi)].map((m) => m[0].toLowerCase());
+  return [...new Set(matches)];
+}
+
+function formatPrReviewersLine(pr = {}, arbitrationSummary = null) {
+  const humanReviewers = [
+    ...((pr.requested_reviewers || []).map((r) => r?.login).filter(Boolean)),
+    ...((pr.requested_teams || []).map((t) => (t?.slug ? `@${t.slug}` : t?.name)).filter(Boolean)),
+  ];
+  const labels = (pr.labels || []).map((l) => String(typeof l === "string" ? l : l?.name || "").toLowerCase());
+  const verdictRaw = String(arbitrationSummary?.verdict || "").toUpperCase();
+  const approvedCount = Number(arbitrationSummary?.approved_count ?? (verdictRaw === "APPROVE" ? 5 : 0));
+  const vetoCount = Number(arbitrationSummary?.veto_count ?? (verdictRaw === "VETO" ? 1 : 0));
+
+  let councilBadge = "⏳ در انتظار رأی 5/5";
+  if (verdictRaw === "VETO" || labels.includes("arbitration:veto")) {
+    councilBadge = `⛔ وتو حاکمیتی (VETO ${vetoCount || 1}/5)`;
+  } else if (verdictRaw === "APPROVE" || labels.includes("arbitration:approved")) {
+    councilBadge = `✅ تأیید اجماع (${approvedCount || 5}/5)`;
+  } else if (pr.merged) {
+    councilBadge = "✅ تأیید اجماع (5/5)";
+  }
+
+  const councilSegment = `${GOVERNANCE_COUNCIL_LABEL_FA} [${councilBadge}]`;
+  if (humanReviewers.length > 0) {
+    return `${humanReviewers.join("، ")} | ${councilSegment}`;
+  }
+  return councilSegment;
+}
+
+function formatArbitrationVetoCard(payload = {}) {
+  const repoSlug = String(payload.repo_slug || "task-hub").replace(/^WORLD-OF-METARANG\//i, "").trim();
+  const projectTitle = payload.project_title_fa || repoSlug;
+  const prNum = Number(payload.pr_number || 0);
+  const prTitle = cleanSnippet(payload.pr_title || `PR #${prNum}`, 200);
+  const prAuthor = payload.pr_author || "contributor";
+  const prUrl = payload.pr_url || `https://github.com/WORLD-OF-METARANG/${repoSlug}`;
+  const vetoArbiters = Array.isArray(payload.veto_arbiters) && payload.veto_arbiters.length
+    ? payload.veto_arbiters
+    : ["arbiter:governance-council"];
+  const vetoCount = Number(payload.veto_count ?? vetoArbiters.length);
+  const approvedCount = Number(payload.approved_count ?? Math.max(0, 5 - vetoCount));
+  const reasons = (Array.isArray(payload.reasons) ? payload.reasons : [])
+    .map((r) => cleanSnippet(String(r || ""), 280))
+    .filter(Boolean);
+  const timeFa = payload.time_fa || formatJalaliDateTime(new Date());
+
+  const lines = [
+    `⛔ هشدار وتو شورای داوری حاکمیتی (VETO) | ${projectTitle}`,
+    `━━━━━━━━━━━━━━━━━━━━`,
+    `⚖️ چک حاکمیتی: governance-arbitration-quorum`,
+    `📊 نتیجه رأی‌گیری: ${approvedCount}/5 تأیید | ${vetoCount}/5 وتو (مرج مسدود شد)`,
+    `📦 مخزن: WORLD-OF-METARANG/${repoSlug}`,
+    `🔢 پول‌ریکوئست: #${prNum} — ${prTitle}`,
+    `👤 توسعه‌دهنده: ${prAuthor}`,
+    `🤖 داور(های) وتوکننده: ${vetoArbiters.join("، ")}`,
+    `🕒 زمان: ${timeFa}`,
+  ];
+  if (reasons.length) {
+    lines.push(`━━━━━━━━━━━━━━━━━━━━`, `🧾 دلایل وتو (VETO Rationale):`);
+    for (const reason of reasons.slice(0, 5)) {
+      lines.push(`▫️ ${reason}`);
+    }
+  }
+  lines.push(
+    `━━━━━━━━━━━━━━━━━━━━`,
+    `🔗 لینک بررسی در گیت‌هاب: ${prUrl}`,
+    `👨‍✈️ ${MENTION_GIT_MANAGER}`
+  );
+  return lines.join("\n");
 }
 
 export {
@@ -2835,6 +2990,9 @@ export {
   formatHistoricalSpecialistCard,
   validateAndNormalizeHistoricalSpecialistPayload,
   deliverHistoricalSpecialistSummary,
+  formatPrReviewersLine,
+  formatArbitrationVetoCard,
+  extractVetoArbitersFromBody,
   resolveDeveloperTier,
   buildProgressBar,
   KV_SEED_FALLBACK,

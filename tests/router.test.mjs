@@ -1063,4 +1063,144 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("renders human reviewers alongside the 5-Arbiter Governance Council on PR cards and dispatches dedicated VETO alerts (MR-ARBITRATION-GATE-AND-MEDIA-FIX-01)", async () => {
+    const workerMod = await import("../worker.js");
+
+    // 1. PR Reviewers line with human reviewers + APPROVED council
+    const withHuman = workerMod.formatPrReviewersLine(
+      { requested_reviewers: [{ login: "hosseinqadiri" }], labels: [] },
+      { verdict: "APPROVE", approved_count: 5, veto_count: 0 }
+    );
+    assert.ok(withHuman.includes("hosseinqadiri"));
+    assert.ok(withHuman.includes("🤖 شورای داوری حاکمیتی (5 داور کنترل‌پلین)"));
+    assert.ok(withHuman.includes("✅ تأیید اجماع (5/5)"));
+
+    // 2. PR Reviewers line with no human reviewers + VETO badge (never bare تعیین نشده)
+    const vetoOnly = workerMod.formatPrReviewersLine(
+      { requested_reviewers: [], labels: [{ name: "arbitration:veto" }] }
+    );
+    assert.ok(vetoOnly.includes("🤖 شورای داوری حاکمیتی (5 داور کنترل‌پلین)"));
+    assert.ok(vetoOnly.includes("⛔ وتو حاکمیتی (VETO"));
+    assert.ok(!vetoOnly.includes("تعیین نشده"));
+
+    // 3. Full pull_request webhook -> central MAIN_PRS card includes the 5-arbiter council line
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init?.body || "{}") });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1001 } }), { status: 200 });
+    };
+    const env = {
+      GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+      REPO_REGISTRY_KV: createMemoryKV(seed),
+      BALE_BOT_TOKEN_1: "test-token-arb-1",
+      BALE_BOT_TOKEN_2: "test-token-arb-2",
+      BALE_BOT_TOKEN_3: "test-token-arb-3",
+      FALLBACK_DEV_CHAT_ID: "11111111",
+    };
+    try {
+      const waitTasks = [];
+      const prReq = await signGitHubRequest(
+        workerMod,
+        "https://router.metarang.com/",
+        "pull_request",
+        "arb-pr-card-001",
+        {
+          action: "opened",
+          repository: {
+            name: "task-hub",
+            full_name: "WORLD-OF-METARANG/task-hub",
+            html_url: "https://github.com/WORLD-OF-METARANG/task-hub",
+            owner: { login: "WORLD-OF-METARANG" },
+          },
+          sender: { login: "hosseinqadiri" },
+          pull_request: {
+            number: 115,
+            title: "feat(governance): 5-vault arbitration council",
+            body: "Refs WORLD-OF-METARANG/task-hub#120",
+            html_url: "https://github.com/WORLD-OF-METARANG/task-hub/pull/115",
+            user: { login: "hosseinqadiri" },
+            base: { ref: "main" },
+            head: { ref: "feat/mr-gov-dynamic-n-01" },
+            labels: [{ name: "domain:devops" }],
+            requested_reviewers: [],
+            assignees: [{ login: "hosseinqadiri" }],
+            commits: 2,
+            changed_files: 4,
+            additions: 120,
+            deletions: 10,
+          },
+        }
+      );
+      const res = await workerMod.default.fetch(prReq, env, { waitUntil(p) { waitTasks.push(p); } });
+      assert.equal(res.status, 200);
+      await Promise.all(waitTasks);
+
+      const mainCard = sent.find((m) => String(m.body?.chat_id) === workerMod.CENTRAL_CHANNELS.MAIN_PRS);
+      assert.ok(mainCard, "Expected central MAIN_PRS card");
+      assert.ok(mainCard.body.text.includes("👀 داوران (Reviewers): 🤖 شورای داوری حاکمیتی (5 داور کنترل‌پلین)"));
+
+      // 4. Bot pull_request_review CHANGES_REQUESTED with METARANG-ARBITRATION-VETO dispatches VETO alert card
+      sent.length = 0;
+      waitTasks.length = 0;
+      const revReq = await signGitHubRequest(
+        workerMod,
+        "https://router.metarang.com/",
+        "pull_request_review",
+        "arb-pr-veto-review-001",
+        {
+          action: "submitted",
+          repository: {
+            name: "task-hub",
+            full_name: "WORLD-OF-METARANG/task-hub",
+            html_url: "https://github.com/WORLD-OF-METARANG/task-hub",
+            owner: { login: "WORLD-OF-METARANG" },
+          },
+          sender: { login: "world-of-metarang-governance-app[bot]", type: "Bot" },
+          pull_request: {
+            number: 115,
+            title: "feat(governance): 5-vault arbitration council",
+            html_url: "https://github.com/WORLD-OF-METARANG/task-hub/pull/115",
+            user: { login: "hosseinqadiri" },
+          },
+          review: {
+            state: "changes_requested",
+            body: "<!-- METARANG-ARBITRATION-VETO --> VETO cast by arbiter:audit-engine on governance-arbitration-quorum.",
+            html_url: "https://github.com/WORLD-OF-METARANG/task-hub/pull/115#pullrequestreview-1",
+          },
+        }
+      );
+      const revRes = await workerMod.default.fetch(revReq, env, { waitUntil(p) { waitTasks.push(p); } });
+      assert.equal(revRes.status, 200);
+      await Promise.all(waitTasks);
+      assert.equal(sent.length, 2);
+      assert.ok(sent[0].body.text.includes("⛔ هشدار وتو شورای داوری حاکمیتی (VETO)"));
+      assert.ok(sent[0].body.text.includes("arbiter:audit-engine"));
+
+      // 5. Dedicated VETO alert via BaleRouterRPC.notifyArbitrationVerdict
+      sent.length = 0;
+      const rpc = new workerMod.BaleRouterRPC({}, env);
+      const vetoRes = await rpc.notifyArbitrationVerdict({
+        repo_slug: "task-hub",
+        pr_number: 115,
+        pr_title: "feat(governance): 5-vault arbitration council",
+        pr_author: "hosseinqadiri",
+        pr_url: "https://github.com/WORLD-OF-METARANG/task-hub/pull/115",
+        verdict: "VETO",
+        approved_count: 4,
+        veto_count: 1,
+        veto_arbiters: ["arbiter:audit-engine"],
+        reasons: ["Deleted unit test file worker/tests/kv-shield.test.mjs"],
+      });
+      assert.equal(vetoRes.ok, true);
+      assert.equal(vetoRes.verdict, "VETO");
+      assert.equal(sent.length, 2); // team chat + CENTRAL_CHANNELS.MAIN_PRS
+      assert.ok(sent[0].body.text.includes("⛔ هشدار وتو شورای داوری حاکمیتی (VETO)"));
+      assert.ok(sent[0].body.text.includes("arbiter:audit-engine"));
+      assert.ok(sent[0].body.text.includes("governance-arbitration-quorum"));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
