@@ -1,4 +1,5 @@
 <!-- METARANG-7LANG-HEADER-START -->
+<!-- METARANG-DOC-REV: 2026-12-20T20:34:06Z | 8e96beff9210 -->
 <div itemscope itemtype="https://schema.org/SoftwareSourceCode">
   <meta itemprop="name" content="WORLD-OF-METARANG / github-bale-router" />
   <meta itemprop="codeRepository" content="https://github.com/WORLD-OF-METARANG/github-bale-router" />
@@ -9,7 +10,7 @@
 
 ![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![40-Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
 
-**Official Languages (7/7):** [English](README.md) · [فارسی](docs/i18n/README.fa.md) · [العربية](docs/i18n/README.ar.md) · [Русский](docs/i18n/README.ru.md) · [简体中文](docs/i18n/README.zh.md) · [Türkçe](docs/i18n/README.tr.md) · [日本語](docs/i18n/README.ja.md)
+**Official Languages (7/7):** [English](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/README.md) · [فارسی](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.fa.md) · [العربية](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.ar.md) · [Русский](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.ru.md) · [简体中文](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.zh.md) · [Türkçe](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.tr.md) · [日本語](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.ja.md)
 
 > **Architectural Role (`devops-cybersecurity` · `REPO-010`):** Unified Cloudflare Edge Worker (`metarang-github-bale-router`, alias `REPO-039`, `v2.2.0`) routing HMAC-verified GitHub webhooks and `BaleRouterRPC` fan-out calls across **WORLD-OF-METARANG** to Bale Messenger (`tapi.bale.ai`) with 3-bot failover, dual-layer semantic deduplication, 2-stage glossary-masked Persian translation, 22-column Media Briefs, and post-HTTP-200 KV delivery receipts.
 <!-- METARANG-7LANG-HEADER-END -->
