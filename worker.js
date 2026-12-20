@@ -1861,6 +1861,30 @@ const SCIENCE_BRANCH_LABELS = {
   "architecture-topology": {
     fa: "معماری کلان، توپولوژی و قراردادهای میان‌مخزنی",
     en: "Enterprise Architecture, Topology & Shared Contracts"
+  },
+  "shared-client-runtime-sdk": {
+    fa: "کیت توسعه کلاینت، Web3 و لایه قرارداد مشترک (Shared SDK)",
+    en: "Shared Client Runtime SDK & Web3 Contracts"
+  },
+  "contract-bridge-specs": {
+    fa: "قراردادهای میان‌مخزنی، Protobuf و OpenAPI",
+    en: "Cross-Repo Contracts, Protobuf & OpenAPI Specs"
+  },
+  "algorithmic-specifications": {
+    fa: "الگوریتم‌های هسته، محاسبات توزیع‌شده و اقتصاد متارنگ",
+    en: "Core Algorithms & Mathematical Specifications"
+  },
+  "executive-architecture-rfcs": {
+    fa: "اسناد معماری کلان، منشور اجرایی و RFCهای سازمانی",
+    en: "Executive Architecture Charters & RFC Specifications"
+  },
+  "automated-media-intelligence": {
+    fa: "رسانه خودکار، دیسکاشن‌های دوزبانه و هوشمندی GEO/SEO",
+    en: "Automated Media Intelligence & GEO/SEO Publishing"
+  },
+  "governance-org-profile": {
+    fa: "پروفایل حاکمیتی سازمان و استانداردهای جهانی گیت‌هاب",
+    en: "Organization Governance Profile & Global Standards"
   }
 };
 
