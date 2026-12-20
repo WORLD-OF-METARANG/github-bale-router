@@ -2,6 +2,58 @@
 const PROD_ISOLATE_SEMANTIC_LOCKS = new Map();
 const ENV_KV_SEMANTIC_LOCKS = new WeakMap();
 const SEMANTIC_DEDUP_WINDOW_MS = 180_000;
+const REPO_CONFIG_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes isolate-memory TTL
+const BOT_COOLDOWN_MS = 60_000;
+
+// Isolate-level runtime caches on globalThis (zero KV writes for routing/rotation/cooldown)
+if (!globalThis.__METARANG_ROUTER_STATE) {
+  globalThis.__METARANG_ROUTER_STATE = {
+    repoConfigCache: new Map(),
+    glossaryCache: { value: null, exp: 0 },
+    botRotationByChat: new Map(),
+    botCooldownUntil: new Map(),
+    recentDelivered: [],
+    recentFailed: [],
+  };
+}
+const ENV_KV_ROUTER_STATES = new WeakMap();
+
+function isMockTestEnv(envObj) {
+  const tok1 = String((envObj && envObj.BALE_BOT_TOKEN_1) || "");
+  return !tok1 || tok1 === "t1" || tok1.startsWith("test-token");
+}
+
+function getIsolateRouterState(envObj) {
+  if (!isMockTestEnv(envObj)) {
+    return globalThis.__METARANG_ROUTER_STATE;
+  }
+  if (envObj && envObj.REPO_REGISTRY_KV && typeof envObj.REPO_REGISTRY_KV === "object") {
+    let st = ENV_KV_ROUTER_STATES.get(envObj.REPO_REGISTRY_KV);
+    if (!st) {
+      st = {
+        repoConfigCache: new Map(),
+        glossaryCache: { value: null, exp: 0 },
+        botRotationByChat: new Map(),
+        botCooldownUntil: new Map(),
+        recentDelivered: [],
+        recentFailed: [],
+      };
+      ENV_KV_ROUTER_STATES.set(envObj.REPO_REGISTRY_KV, st);
+    }
+    return st;
+  }
+  return {
+    repoConfigCache: new Map(),
+    glossaryCache: { value: null, exp: 0 },
+    botRotationByChat: new Map(),
+    botCooldownUntil: new Map(),
+    recentDelivered: [],
+    recentFailed: [],
+  };
+}
+
+const KV_SEMANTIC_DEDUP_EVENTS = new Set(["release", "discussion"]);
+const ESSENTIAL_KV_RECEIPT_EVENTS = new Set(["infra_audit_report", "discussion", "release", "audit"]);
 
 function computeSemanticBaleHash(chatId, rawMsg) {
   const withoutTime = String(rawMsg || "")
@@ -22,9 +74,7 @@ function computeSemanticBaleHash(chatId, rawMsg) {
 }
 
 function getSynchronousLockMap(envObj) {
-  const tok1 = String((envObj && envObj.BALE_BOT_TOKEN_1) || "");
-  const isMockTest = !tok1 || tok1 === "t1" || tok1.startsWith("test-token");
-  if (!isMockTest) {
+  if (!isMockTestEnv(envObj)) {
     return PROD_ISOLATE_SEMANTIC_LOCKS;
   }
   if (envObj && envObj.REPO_REGISTRY_KV && typeof envObj.REPO_REGISTRY_KV === "object") {
@@ -38,7 +88,7 @@ function getSynchronousLockMap(envObj) {
   return new Map();
 }
 
-async function shouldSuppressDuplicateBaleMessage(chatIdArg, msgArg, envArg) {
+async function shouldSuppressDuplicateBaleMessage(chatIdArg, msgArg, envArg, eventType = "") {
   const semKey = computeSemanticBaleHash(chatIdArg, msgArg);
   const now = Date.now();
   const memMap = getSynchronousLockMap(envArg);
@@ -50,7 +100,10 @@ async function shouldSuppressDuplicateBaleMessage(chatIdArg, msgArg, envArg) {
   }
   memMap.set(semKey, now + SEMANTIC_DEDUP_WINDOW_MS);
 
-  if (envArg && envArg.REPO_REGISTRY_KV) {
+  // Persist cross-isolate KV semantic lock ONLY for critical release/discussion events;
+  // routine CI/webhook events rely solely on isolate memory (0 KV writes).
+  const normalizedEvent = String(eventType || "").trim().toLowerCase();
+  if (KV_SEMANTIC_DEDUP_EVENTS.has(normalizedEvent) && envArg && envArg.REPO_REGISTRY_KV) {
     try {
       const existing = await envArg.REPO_REGISTRY_KV.get(semKey);
       if (existing) return true;
@@ -71,9 +124,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import KV_SEED_FALLBACK from "./kv-seed.json" with { type: "json" };
 
 function getXpIdempotencyLockMap(envObj) {
-  const tok1 = String((envObj && envObj.BALE_BOT_TOKEN_1) || "");
-  const isMockTest = !tok1 || tok1 === "t1" || tok1.startsWith("test-token");
-  if (!isMockTest) {
+  if (!isMockTestEnv(envObj)) {
     return PROD_ISOLATE_XP_LOCKS;
   }
   if (envObj && envObj.REPO_REGISTRY_KV && typeof envObj.REPO_REGISTRY_KV === "object") {
@@ -136,13 +187,32 @@ async function isAuthorizedAdminRequest(request, env) {
   return { ok: false, status: 401, error: "UNAUTHORIZED" };
 }
 
+function shouldPersistReceiptToKv(receipt) {
+  if (!receipt) return false;
+  if (!receipt.delivered_ok) return true;
+  if (receipt.disc_number) return true;
+  const repoClean = String(receipt.repo_name || "").trim().toLowerCase();
+  const evtClean = String(receipt.event_type || "").trim().toLowerCase();
+  if (repoClean === "audit-engine" || String(receipt.chat_id || "") === INFRA_AUDIT_GROUP_ID) return true;
+  return ESSENTIAL_KV_RECEIPT_EVENTS.has(evtClean);
+}
+
 async function recordVerifiedBaleReceipt(env, receipt) {
+  const state = getIsolateRouterState(env);
+  const memList = receipt.delivered_ok ? state.recentDelivered : state.recentFailed;
+  memList.unshift(receipt);
+  if (memList.length > 50) memList.length = 50;
+
   if (!env || !env.REPO_REGISTRY_KV) return;
+  if (!shouldPersistReceiptToKv(receipt)) return;
+
   try {
-    const key = `bale_receipt:${receipt.delivery_id || Date.now()}`;
-    await env.REPO_REGISTRY_KV.put(key, JSON.stringify(receipt), { expirationTtl: 604800 });
     if (receipt.disc_number) {
-      await env.REPO_REGISTRY_KV.put(`bale_disc_delivered:${receipt.disc_number}`, JSON.stringify(receipt), { expirationTtl: 604800 });
+      await env.REPO_REGISTRY_KV.put(
+        `bale_disc_delivered:${receipt.disc_number}`,
+        JSON.stringify(receipt),
+        { expirationTtl: 604800 }
+      );
     }
     const listKey = receipt.delivered_ok ? "bale_recent_receipts" : "bale_failed_deliveries";
     const rawList = await env.REPO_REGISTRY_KV.get(listKey);
@@ -150,6 +220,29 @@ async function recordVerifiedBaleReceipt(env, receipt) {
     arr.unshift(receipt);
     await env.REPO_REGISTRY_KV.put(listKey, JSON.stringify(arr.slice(0, 50)), { expirationTtl: 604800 });
   } catch {}
+}
+
+async function getMergedAuditReceipts(env) {
+  const state = getIsolateRouterState(env);
+  const recentRaw = env?.REPO_REGISTRY_KV ? await env.REPO_REGISTRY_KV.get("bale_recent_receipts") : null;
+  const failedRaw = env?.REPO_REGISTRY_KV ? await env.REPO_REGISTRY_KV.get("bale_failed_deliveries") : null;
+  const mergeList = (memArr, kvRaw) => {
+    const kvArr = kvRaw ? JSON.parse(kvRaw) : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of [...memArr, ...kvArr]) {
+      const k = `${item.delivery_id || ""}|${item.delivered_at || ""}|${item.chat_id || ""}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(item);
+      if (out.length >= 50) break;
+    }
+    return out;
+  };
+  return {
+    recent_delivered: mergeList(state.recentDelivered, recentRaw),
+    recent_failed: mergeList(state.recentFailed, failedRaw),
+  };
 }
 
 async function isAuthorizedAuditRequest(request, env) {
@@ -244,8 +337,7 @@ export default {
           headers: { "Content-Type": "application/json; charset=utf-8" },
         });
       }
-      const recentRaw = env.REPO_REGISTRY_KV ? await env.REPO_REGISTRY_KV.get("bale_recent_receipts") : null;
-      const failedRaw = env.REPO_REGISTRY_KV ? await env.REPO_REGISTRY_KV.get("bale_failed_deliveries") : null;
+      const mergedReceipts = await getMergedAuditReceipts(env);
       const discParam = reqUrl.searchParams.get("disc");
       const discReceiptRaw = (discParam && env.REPO_REGISTRY_KV)
         ? await env.REPO_REGISTRY_KV.get(`bale_disc_delivered:${discParam}`)
@@ -254,8 +346,8 @@ export default {
         ok: true,
         infra_audit_group_id: INFRA_AUDIT_GROUP_ID,
         bots_configured: [Boolean(env.BALE_BOT_TOKEN_1), Boolean(env.BALE_BOT_TOKEN_2), Boolean(env.BALE_BOT_TOKEN_3)].filter(Boolean).length,
-        recent_delivered: recentRaw ? JSON.parse(recentRaw) : [],
-        recent_failed: failedRaw ? JSON.parse(failedRaw) : [],
+        recent_delivered: mergedReceipts.recent_delivered,
+        recent_failed: mergedReceipts.recent_failed,
         queried_discussion_receipt: discReceiptRaw ? JSON.parse(discReceiptRaw) : null,
       }), {
         status: 200,
@@ -1160,7 +1252,7 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
  * ==============================================================================
  */
 async function sendWithThreeBotPool(chatId, rawText, env, meta = {}, forcedBotIndex = null) {
-  if (await shouldSuppressDuplicateBaleMessage(chatId, rawText, env)) {
+  if (await shouldSuppressDuplicateBaleMessage(chatId, rawText, env, meta && meta.eventType)) {
     return { ok: true, deduplicated: true };
   }
   const tokens = [
@@ -1176,30 +1268,25 @@ async function sendWithThreeBotPool(chatId, rawText, env, meta = {}, forcedBotIn
       : rawText;
 
   const now = Date.now();
+  const routerState = getIsolateRouterState(env);
   let startIndex = 0;
 
   if (forcedBotIndex !== null) {
     startIndex = forcedBotIndex;
   } else {
+    // Pure in-memory isolate round-robin rotation per chat (0 KV reads, 0 KV writes)
+    const chatKey = String(chatId);
+    const prevIdx = routerState.botRotationByChat.has(chatKey)
+      ? routerState.botRotationByChat.get(chatKey)
+      : -1;
     const isIsolateBurst = now - lastDispatchTs < BURST_WINDOW_MS || activeInFlightCount > 0;
     lastDispatchTs = now;
-
-    if (isIsolateBurst) {
-      startIndex = activeInFlightCount % 2 === 0 ? 1 : 2;
-    } else if (env.REPO_REGISTRY_KV) {
-      try {
-        const lockKey = `burst_lock:${chatId}`;
-        const existingLock = await env.REPO_REGISTRY_KV.get(lockKey);
-        if (existingLock === "1") {
-          startIndex = 1;
-          await env.REPO_REGISTRY_KV.put(lockKey, "2", { expirationTtl: 60 });
-        } else if (existingLock === "2") {
-          startIndex = 2;
-          await env.REPO_REGISTRY_KV.put(lockKey, "3", { expirationTtl: 60 });
-        } else {
-          await env.REPO_REGISTRY_KV.put(lockKey, "1", { expirationTtl: 60 });
-        }
-      } catch {}
+    const step = isIsolateBurst ? 1 + (activeInFlightCount % 2) : 1;
+    startIndex = (prevIdx + step) % 3;
+    routerState.botRotationByChat.set(chatKey, startIndex);
+    if (routerState.botRotationByChat.size > 500) {
+      const oldestKey = routerState.botRotationByChat.keys().next().value;
+      if (oldestKey !== undefined) routerState.botRotationByChat.delete(oldestKey);
     }
   }
 
@@ -1220,14 +1307,12 @@ async function sendWithThreeBotPool(chatId, rawText, env, meta = {}, forcedBotIn
         continue;
       }
 
-      if (env.REPO_REGISTRY_KV && forcedBotIndex === null) {
-        try {
-          const cd = await env.REPO_REGISTRY_KV.get(`bot_cooldown:${botIdx + 1}`);
-          if (cd === "1" && attempt < attemptOrder.length - 1) {
-            errors.push(`Bot ${botIdx + 1}: In KV cooldown`);
-            continue;
-          }
-        } catch {}
+      if (forcedBotIndex === null) {
+        const cdUntil = routerState.botCooldownUntil.get(botIdx) || 0;
+        if (cdUntil > Date.now() && attempt < attemptOrder.length - 1) {
+          errors.push(`Bot ${botIdx + 1}: In isolate cooldown`);
+          continue;
+        }
       }
 
       try {
@@ -1242,26 +1327,24 @@ async function sendWithThreeBotPool(chatId, rawText, env, meta = {}, forcedBotIn
         });
 
         if (res.ok) {
-        await recordVerifiedBaleReceipt(env, {
-          delivered_ok: true,
-          status_code: res.status,
-          chat_id: String(chatId),
-          repo_name: (meta && meta.repoName) || "",
-          event_type: (meta && meta.eventType) || "",
-          delivery_id: (meta && meta.deliveryId) || `ok-${Date.now()}`,
-          disc_number: (meta && meta.discNumber) || null,
-          delivered_at: new Date().toISOString(),
-        });
+          await recordVerifiedBaleReceipt(env, {
+            delivered_ok: true,
+            status_code: res.status,
+            chat_id: String(chatId),
+            repo_name: (meta && meta.repoName) || "",
+            event_type: (meta && meta.eventType) || "",
+            delivery_id: (meta && meta.deliveryId) || `ok-${Date.now()}`,
+            disc_number: (meta && meta.discNumber) || null,
+            delivered_at: new Date().toISOString(),
+          });
           return { ok: true, bot: botIdx + 1 };
         }
 
         const errBody = await res.text();
         errors.push(`Bot ${botIdx + 1} -> HTTP ${res.status}: ${errBody.slice(0, 180)}`);
 
-        if (res.status === 429 && env.REPO_REGISTRY_KV) {
-          try {
-            await env.REPO_REGISTRY_KV.put(`bot_cooldown:${botIdx + 1}`, "1", { expirationTtl: 60 });
-          } catch {}
+        if (res.status === 429) {
+          routerState.botCooldownUntil.set(botIdx, Date.now() + BOT_COOLDOWN_MS);
         }
 
         await sleep(250 * Math.pow(2, attempt));
@@ -1273,6 +1356,18 @@ async function sendWithThreeBotPool(chatId, rawText, env, meta = {}, forcedBotIn
   } finally {
     activeInFlightCount = Math.max(0, activeInFlightCount - 1);
   }
+
+  await recordVerifiedBaleReceipt(env, {
+    delivered_ok: false,
+    status_code: 502,
+    chat_id: String(chatId),
+    repo_name: (meta && meta.repoName) || "",
+    event_type: (meta && meta.eventType) || "",
+    delivery_id: (meta && meta.deliveryId) || `fail-${Date.now()}`,
+    disc_number: (meta && meta.discNumber) || null,
+    errors: errors.slice(0, 3),
+    delivered_at: new Date().toISOString(),
+  });
 
   // All 3 bots failed -> Send Dead-Letter Diagnostic Card
   const deadLetterChatId = env.DEAD_LETTER_CHAT_ID || "4812582801";
@@ -1310,28 +1405,40 @@ async function sendWithThreeBotPool(chatId, rawText, env, meta = {}, forcedBotIn
  * ==============================================================================
  */
 async function getGlossary(env) {
-  if (env.REPO_REGISTRY_KV) {
+  const routerState = getIsolateRouterState(env);
+  const now = Date.now();
+  if (routerState.glossaryCache && routerState.glossaryCache.value && routerState.glossaryCache.exp > now) {
+    return routerState.glossaryCache.value;
+  }
+  let resolved = DEFAULT_GLOSSARY;
+  if (env.TRANSLATION_GLOSSARY) {
+    try {
+      const parsed = JSON.parse(env.TRANSLATION_GLOSSARY);
+      resolved = {
+        exact_replacements: { ...DEFAULT_GLOSSARY.exact_replacements, ...(parsed.exact_replacements || {}) },
+        post_translation_fixes: { ...DEFAULT_GLOSSARY.post_translation_fixes, ...(parsed.post_translation_fixes || {}) }
+      };
+    } catch {}
+  } else if (KV_SEED_FALLBACK["config:translation_glossary"]) {
+    const parsed = KV_SEED_FALLBACK["config:translation_glossary"];
+    resolved = {
+      exact_replacements: { ...DEFAULT_GLOSSARY.exact_replacements, ...(parsed.exact_replacements || {}) },
+      post_translation_fixes: { ...DEFAULT_GLOSSARY.post_translation_fixes, ...(parsed.post_translation_fixes || {}) }
+    };
+  } else if (env.REPO_REGISTRY_KV) {
     try {
       const raw = await env.REPO_REGISTRY_KV.get("config:translation_glossary");
       if (raw) {
         const parsed = JSON.parse(raw);
-        return {
+        resolved = {
           exact_replacements: { ...DEFAULT_GLOSSARY.exact_replacements, ...(parsed.exact_replacements || {}) },
           post_translation_fixes: { ...DEFAULT_GLOSSARY.post_translation_fixes, ...(parsed.post_translation_fixes || {}) }
         };
       }
     } catch {}
   }
-  if (env.TRANSLATION_GLOSSARY) {
-    try {
-      const parsed = JSON.parse(env.TRANSLATION_GLOSSARY);
-      return {
-        exact_replacements: { ...DEFAULT_GLOSSARY.exact_replacements, ...(parsed.exact_replacements || {}) },
-        post_translation_fixes: { ...DEFAULT_GLOSSARY.post_translation_fixes, ...(parsed.post_translation_fixes || {}) }
-      };
-    } catch {}
-  }
-  return DEFAULT_GLOSSARY;
+  routerState.glossaryCache = { value: resolved, exp: now + REPO_CONFIG_CACHE_TTL_MS };
+  return resolved;
 }
 
 async function translateTitle(title, env) {
@@ -1504,31 +1611,48 @@ async function resolveRepoConfig(repoName, env) {
     return { ...defaultCfg, ...entry };
   };
 
+  const routerState = getIsolateRouterState(env);
+  const now = Date.now();
+  if (cleanName) {
+    const cached = routerState.repoConfigCache.get(cleanName);
+    if (cached && cached.exp > now) {
+      return cached.value;
+    }
+  }
+
+  // 1. Primary zero-KV path: bundled kv-seed.json (covers 100% of 40 active repos & aliases)
+  const seeded = cleanName ? lookupSeed(cleanName) : null;
+  if (seeded) {
+    routerState.repoConfigCache.set(cleanName, { value: seeded, exp: now + REPO_CONFIG_CACHE_TTL_MS });
+    return seeded;
+  }
+
+  // 2. Fallback KV lookup (cached in isolate memory for 30 minutes) for dynamically added repos
   if (env && env.REPO_REGISTRY_KV && cleanName) {
     try {
       const raw = await env.REPO_REGISTRY_KV.get(`repo:${cleanName}`);
       if (raw) {
         const parsed = JSON.parse(raw);
+        let resolvedCfg = { ...defaultCfg, ...parsed };
         if (parsed.alias_of) {
-          const targetRaw = await env.REPO_REGISTRY_KV.get(`repo:${parsed.alias_of}`);
-          if (targetRaw) {
-            return { ...defaultCfg, ...JSON.parse(targetRaw) };
-          }
           const seedAlias = lookupSeed(parsed.alias_of);
-          if (seedAlias) return seedAlias;
+          if (seedAlias) {
+            resolvedCfg = seedAlias;
+          } else {
+            const targetRaw = await env.REPO_REGISTRY_KV.get(`repo:${parsed.alias_of}`);
+            if (targetRaw) resolvedCfg = { ...defaultCfg, ...JSON.parse(targetRaw) };
+          }
         }
-        return { ...defaultCfg, ...parsed };
+        routerState.repoConfigCache.set(cleanName, { value: resolvedCfg, exp: now + REPO_CONFIG_CACHE_TTL_MS });
+        return resolvedCfg;
       }
     } catch {
-      // Fall through to deterministic kv-seed.json map below
+      // Fall through to deterministic defaults below
     }
   }
 
-  const seeded = cleanName ? lookupSeed(cleanName) : null;
-  if (seeded) return seeded;
-
   if (cleanName.toLowerCase() === "audit-engine") {
-    return {
+    const auditCfg = {
       ...defaultCfg,
       repo: "audit-engine",
       domain: "infra_audit",
@@ -1536,9 +1660,28 @@ async function resolveRepoConfig(repoName, env) {
       project_title_fa: "موتور بازرسی زیرساخت و پایش ۴۰ مخزن متارنگ",
       project_title_en: "MetaRang 40-Repo Infrastructure Audit Engine"
     };
+    routerState.repoConfigCache.set(cleanName, { value: auditCfg, exp: now + REPO_CONFIG_CACHE_TTL_MS });
+    return auditCfg;
   }
 
   return defaultCfg;
+}
+
+function canonicalizeKvValue(rawVal) {
+  const str = typeof rawVal === "string" ? rawVal : JSON.stringify(rawVal);
+  try {
+    const parsed = JSON.parse(str);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const sorted = {};
+      for (const k of Object.keys(parsed).sort()) {
+        sorted[k] = parsed[k];
+      }
+      return JSON.stringify(sorted);
+    }
+    return JSON.stringify(parsed);
+  } catch {
+    return str.trim();
+  }
 }
 
 async function handleAdminSync(request, env) {
@@ -1561,7 +1704,10 @@ async function handleAdminSync(request, env) {
     ? body
     : Object.entries(body).map(([key, value]) => ({ key, value }));
 
-  let count = 0;
+  const routerState = getIsolateRouterState(env);
+  let syncedCount = 0;
+  let skippedCount = 0;
+
   for (const item of entries) {
     if (!item.key || !item.value) continue;
     const kvKey =
@@ -1569,11 +1715,34 @@ async function handleAdminSync(request, env) {
         ? item.key
         : `repo:${item.key}`;
     const kvVal = typeof item.value === "string" ? item.value : JSON.stringify(item.value);
+    const nextCanon = canonicalizeKvValue(kvVal);
+
+    let existingRaw = null;
+    try {
+      existingRaw = await env.REPO_REGISTRY_KV.get(kvKey);
+    } catch {}
+
+    if (existingRaw !== null && canonicalizeKvValue(existingRaw) === nextCanon) {
+      skippedCount++;
+      continue;
+    }
+
     await env.REPO_REGISTRY_KV.put(kvKey, kvVal);
-    count++;
+    syncedCount++;
+
+    if (kvKey.startsWith("repo:")) {
+      routerState.repoConfigCache.delete(kvKey.slice(5));
+    } else if (kvKey === "config:translation_glossary") {
+      routerState.glossaryCache = { value: null, exp: 0 };
+    }
   }
 
-  return jsonResponse({ ok: true, synced_keys: count }, 200);
+  return jsonResponse({
+    ok: true,
+    synced_keys: syncedCount,
+    skipped_unchanged_keys: skippedCount,
+    total_entries: syncedCount + skippedCount
+  }, 200);
 }
 
 /**
@@ -2172,13 +2341,12 @@ export class BaleRouterRPC extends WorkerEntrypoint {
   }
 
   async getAuditReceipts() {
-    const recentRaw = this.env.REPO_REGISTRY_KV ? await this.env.REPO_REGISTRY_KV.get("bale_recent_receipts") : null;
-    const failedRaw = this.env.REPO_REGISTRY_KV ? await this.env.REPO_REGISTRY_KV.get("bale_failed_deliveries") : null;
+    const merged = await getMergedAuditReceipts(this.env);
     return {
       ok: true,
       infra_audit_group_id: "6129972728",
-      recent_delivered: recentRaw ? JSON.parse(recentRaw) : [],
-      recent_failed: failedRaw ? JSON.parse(failedRaw) : [],
+      recent_delivered: merged.recent_delivered,
+      recent_failed: merged.recent_failed,
     };
   }
 

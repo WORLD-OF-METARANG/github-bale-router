@@ -679,4 +679,148 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
     );
     assert.equal(ghBadSig.status, 401);
   });
+
+  // ============================================================================
+  // MR-GOV-OPS-HARDEN-01: >80% Cloudflare KV Daily Write Reduction
+  // ============================================================================
+
+  it("executes zero KV writes and zero KV reads on routine bundled-repo webhooks and rotates 3 bots in isolate memory", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    try {
+      let kvGets = 0;
+      let kvPuts = 0;
+      const baseKv = createMemoryKV(seed);
+      const trackedKv = {
+        store: baseKv.store,
+        async get(key) { kvGets++; return baseKv.get(key); },
+        async put(key, val, opts) { kvPuts++; return baseKv.put(key, val, opts); },
+      };
+
+      const env = {
+        REPO_REGISTRY_KV: trackedKv,
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "4812582801"
+      };
+
+      // Send 3 distinct routine push webhooks -> should rotate across bots 1, 2, 3 with 0 KV writes & 0 KV reads!
+      for (let i = 1; i <= 3; i++) {
+        const ctx = { promises: [], waitUntil(p) { this.promises.push(p); } };
+        const req = await signGitHubRequest(workerMod, "https://router.metarang.com/", "push", `kv-opt-push-${i}`, {
+          ref: "refs/heads/main",
+          repository: { name: "web-nextjs", full_name: "WORLD-OF-METARANG/web-nextjs", owner: { login: "WORLD-OF-METARANG" } },
+          sender: { login: "hosseinqadiri", type: "User" },
+          commits: [{ id: `abc000${i}`, message: `feat(ui): change ${i}`, url: `https://github.com/WORLD-OF-METARANG/web-nextjs/commit/abc000${i}` }]
+        });
+        await workerMod.default.fetch(req, env, ctx);
+        await Promise.all(ctx.promises);
+      }
+
+      assert.equal(sent.length, 3);
+      assert.equal(kvPuts, 0, `Expected 0 KV.put calls for 3 routine push webhooks, got ${kvPuts}`);
+      assert.equal(kvGets, 0, `Expected 0 KV.get calls for bundled repo routing & glossary, got ${kvGets}`);
+      const usedBots = new Set(sent.map((s) => s.url.match(/bot(test-token-\d)/)?.[1]));
+      assert.equal(usedBots.size, 3, `Expected round-robin rotation across all 3 bots, got ${[...usedBots].join(",")}`);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("restricts POST /api/xp-award runtime KV writes strictly to xp_award_sent:<delivery_id> (1 write total)", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200 });
+
+    try {
+      const putKeys = [];
+      const baseKv = createMemoryKV(seed);
+      const trackedKv = {
+        store: baseKv.store,
+        async get(key) { return baseKv.get(key); },
+        async put(key, val, opts) { putKeys.push(key); return baseKv.put(key, val, opts); },
+      };
+
+      const env = {
+        REPO_REGISTRY_KV: trackedKv,
+        XP_AWARD_HMAC_SECRET: TEST_XP_SECRET,
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "4812582801"
+      };
+
+      const payload = buildSampleXpPayload({ delivery_id: "shared-sdk:pr-5:MR-README-01-WAVE1", repo_slug: "shared-sdk" });
+      const req = await signXpRequest(workerMod, payload, TEST_XP_SECRET);
+      const res = await workerMod.default.fetch(req, env, { waitUntil() {} });
+      assert.equal(res.status, 200);
+      assert.deepEqual(putKeys, ["xp_award_sent:shared-sdk:pr-5:MR-README-01-WAVE1"]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("performs diff-only KV.put in POST /admin/sync-repos (0 writes on identical seed, 1 write on single modified repo)", async () => {
+    const putKeys = [];
+    const baseKv = createMemoryKV(seed);
+    const trackedKv = {
+      store: baseKv.store,
+      async get(key) { return baseKv.get(key); },
+      async put(key, val, opts) { putKeys.push(key); return baseKv.put(key, val, opts); },
+    };
+
+    const env = {
+      REPO_REGISTRY_KV: trackedKv,
+      ADMIN_SYNC_TOKEN: TEST_ADMIN_TOKEN,
+      BALE_BOT_TOKEN_1: "test-token-1"
+    };
+
+    // 1. Sync identical seed -> 0 KV writes!
+    const res1 = await workerMod.default.fetch(
+      new Request("https://router.metarang.com/admin/sync-repos", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TEST_ADMIN_TOKEN}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(seed)
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(res1.status, 200);
+    const json1 = await res1.json();
+    assert.equal(json1.ok, true);
+    assert.equal(json1.synced_keys, 0);
+    assert.equal(json1.skipped_unchanged_keys, Object.keys(seed).length);
+    assert.equal(putKeys.length, 0);
+
+    // 2. Modify exactly 1 entry -> strictly 1 KV write!
+    const modifiedSeed = structuredClone(seed);
+    modifiedSeed["repo:shared-sdk"].project_title_en = "MetaRang Shared SDK (Updated)";
+    const res2 = await workerMod.default.fetch(
+      new Request("https://router.metarang.com/admin/sync-repos", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TEST_ADMIN_TOKEN}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(modifiedSeed)
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(res2.status, 200);
+    const json2 = await res2.json();
+    assert.equal(json2.ok, true);
+    assert.equal(json2.synced_keys, 1);
+    assert.equal(json2.skipped_unchanged_keys, Object.keys(seed).length - 1);
+    assert.deepEqual(putKeys, ["repo:shared-sdk"]);
+  });
 });
