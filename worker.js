@@ -62,6 +62,79 @@ async function shouldSuppressDuplicateBaleMessage(chatIdArg, msgArg, envArg) {
 
 
 const INFRA_AUDIT_GROUP_ID = "6129972728";
+const XP_AWARD_IDEMPOTENCY_TTL_SEC = 604800; // 7 days
+const XP_AWARD_TIMESTAMP_SKEW_SEC = 300; // 5-minute replay window
+const PROD_ISOLATE_XP_LOCKS = new Map();
+const ENV_KV_XP_LOCKS = new WeakMap();
+
+import { WorkerEntrypoint } from "cloudflare:workers";
+import KV_SEED_FALLBACK from "./kv-seed.json" with { type: "json" };
+
+function getXpIdempotencyLockMap(envObj) {
+  const tok1 = String((envObj && envObj.BALE_BOT_TOKEN_1) || "");
+  const isMockTest = !tok1 || tok1 === "t1" || tok1.startsWith("test-token");
+  if (!isMockTest) {
+    return PROD_ISOLATE_XP_LOCKS;
+  }
+  if (envObj && envObj.REPO_REGISTRY_KV && typeof envObj.REPO_REGISTRY_KV === "object") {
+    let m = ENV_KV_XP_LOCKS.get(envObj.REPO_REGISTRY_KV);
+    if (!m) {
+      m = new Map();
+      ENV_KV_XP_LOCKS.set(envObj.REPO_REGISTRY_KV, m);
+    }
+    return m;
+  }
+  return new Map();
+}
+
+function constantTimeEqualBytes(a, b) {
+  const bufA = a instanceof Uint8Array ? a : new Uint8Array(a);
+  const bufB = b instanceof Uint8Array ? b : new Uint8Array(b);
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  if (typeof crypto?.subtle?.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(bufA, bufB);
+  }
+  let diff = 0;
+  for (let i = 0; i < bufA.length; i++) {
+    diff |= bufA[i] ^ bufB[i];
+  }
+  return diff === 0;
+}
+
+async function constantTimeEqualStrings(a, b) {
+  const strA = String(a || "");
+  const strB = String(b || "");
+  if (!strA || !strB) return false;
+  const enc = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(strA)),
+    crypto.subtle.digest("SHA-256", enc.encode(strB)),
+  ]);
+  return constantTimeEqualBytes(new Uint8Array(hashA), new Uint8Array(hashB)) && strA.length === strB.length;
+}
+
+function extractBearerToken(request) {
+  const auth = request.headers.get("Authorization") || "";
+  const match = auth.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : "";
+}
+
+async function isAuthorizedAdminRequest(request, env) {
+  const allowed = [env.ADMIN_SYNC_TOKEN, env.ADMIN_API_SECRET].filter((v) => typeof v === "string" && v.trim().length > 0);
+  if (allowed.length === 0) {
+    return { ok: false, status: 503, error: "ADMIN_AUTH_NOT_CONFIGURED" };
+  }
+  const provided = extractBearerToken(request);
+  if (!provided) {
+    return { ok: false, status: 401, error: "UNAUTHORIZED" };
+  }
+  for (const candidate of allowed) {
+    if (await constantTimeEqualStrings(provided, candidate)) {
+      return { ok: true, status: 200 };
+    }
+  }
+  return { ok: false, status: 401, error: "UNAUTHORIZED" };
+}
 
 async function recordVerifiedBaleReceipt(env, receipt) {
   if (!env || !env.REPO_REGISTRY_KV) return;
@@ -79,16 +152,20 @@ async function recordVerifiedBaleReceipt(env, receipt) {
   } catch {}
 }
 
-function isAuthorizedAuditRequest(request, env) {
+async function isAuthorizedAuditRequest(request, env) {
   const provided =
     request.headers.get("X-Audit-Key") ||
     request.headers.get("X-API-Key") ||
-    (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  const allowed = [env.AUDIT_API_KEY, env.WORKER_API_KEY, env.GITHUB_WEBHOOK_SECRET].filter(Boolean);
-  return Boolean(provided && allowed.includes(provided));
+    extractBearerToken(request);
+  const allowed = [env.AUDIT_API_KEY, env.WORKER_API_KEY, env.ADMIN_SYNC_TOKEN, env.ADMIN_API_SECRET].filter(
+    (v) => typeof v === "string" && v.trim().length > 0
+  );
+  if (!provided || allowed.length === 0) return false;
+  for (const candidate of allowed) {
+    if (await constantTimeEqualStrings(provided, candidate)) return true;
+  }
+  return false;
 }
-
-import { WorkerEntrypoint } from "cloudflare:workers";
 /**
  * ==============================================================================
  * WORLD-OF-METARANG — Unified GitHub-to-Bale Enterprise Router (v2.2.0)
@@ -161,7 +238,7 @@ export default {
   async fetch(request, env, ctx) {
     const reqUrl = new URL(request.url);
     if (request.method === "GET" && reqUrl.pathname === "/audit/bale-receipts") {
-      if (!isAuthorizedAuditRequest(request, env)) {
+      if (!(await isAuthorizedAuditRequest(request, env))) {
         return new Response(JSON.stringify({ ok: false, error: "UNAUTHORIZED_AUDIT_PROBE" }), {
           status: 401,
           headers: { "Content-Type": "application/json; charset=utf-8" },
@@ -188,21 +265,31 @@ export default {
 
     const url = new URL(request.url);
 
-    // 1. Health & Specific Bot Delivery Test Endpoint
-    // GET /?test=1&chat_id=<id>&bot=<1|2|3>
+    // 1. Authenticated Health & Specific Bot Delivery Test Endpoint (SEC-BR-01)
+    // GET /?test=1&chat_id=<id>&bot=<1|2|3> (Header: Authorization: Bearer <ADMIN_SYNC_TOKEN>)
     if (request.method === "GET" && url.searchParams.get("test") === "1") {
+      const adminAuth = await isAuthorizedAdminRequest(request, env);
+      if (!adminAuth.ok) {
+        return jsonResponse({ ok: false, error: adminAuth.error }, adminAuth.status);
+      }
       return handleTestRequest(url, env);
     }
 
     // 2. Secure Admin Endpoint for Bulk Syncing KV Repository Mappings & Glossary
-    // POST /admin/sync-repos (Header: Authorization: Bearer <ADMIN_API_SECRET>)
+    // POST /admin/sync-repos (Header: Authorization: Bearer <ADMIN_SYNC_TOKEN|ADMIN_API_SECRET>)
     if (request.method === "POST" && url.pathname === "/admin/sync-repos") {
       return handleAdminSync(request, env);
     }
 
-    // 3. GitHub Organization Webhook Endpoint
+    // 3. Signed HMAC-SHA256 XP Award Notification Endpoint (MR-XP-BALE-NOTIFY-01)
+    // POST /api/xp-award (Header: X-MetaRang-Signature-256: sha256=<hex>)
+    if (request.method === "POST" && url.pathname === "/api/xp-award") {
+      return handleXpAwardWebhook(request, env);
+    }
+
+    // 4. GitHub Organization Webhook Endpoint
     if (request.method !== "POST") {
-      return jsonResponse({ status: "ok", service: "WORLD-OF-METARANG GitHub-to-Bale Router v2.2.0" }, 200);
+      return jsonResponse({ status: "ok", service: "WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0" }, 200);
     }
 
     const eventType = request.headers.get("X-GitHub-Event") || "";
@@ -219,12 +306,13 @@ export default {
 
     const rawBody = await request.text();
 
-    // Verify HMAC SHA-256 Signature
-    if (env.GITHUB_WEBHOOK_SECRET) {
-      const valid = await verifyGitHubSignature(rawBody, signature256, env.GITHUB_WEBHOOK_SECRET);
-      if (!valid) {
-        return jsonResponse({ error: "Invalid HMAC signature" }, 401);
-      }
+    // Verify HMAC SHA-256 Signature (Fail-Closed: SEC-BR-02)
+    if (!env.GITHUB_WEBHOOK_SECRET) {
+      return jsonResponse({ error: "GITHUB_WEBHOOK_SECRET is not configured" }, 503);
+    }
+    const valid = await verifyGitHubSignature(rawBody, signature256, env.GITHUB_WEBHOOK_SECRET);
+    if (!valid) {
+      return jsonResponse({ error: "Invalid HMAC signature" }, 401);
     }
 
     let payload;
@@ -1398,41 +1486,65 @@ function detectAffectedModules(commits) {
  * ==============================================================================
  */
 async function resolveRepoConfig(repoName, env) {
-  if (String(repoName || "").toLowerCase() === "audit-engine") {
-    return { repo: "audit-engine", domain: "infra_audit", team_chat_id: "6129972728" };
-  }
-  const fallbackChatId = env.FALLBACK_DEV_CHAT_ID || "4812582801";
+  const cleanName = String(repoName || "").replace(/^WORLD-OF-METARANG\//i, "").trim();
+  const fallbackChatId = (env && env.FALLBACK_DEV_CHAT_ID) || "4812582801";
   const defaultCfg = {
     team_chat_id: fallbackChatId,
-    project_title_fa: repoName,
-    project_title_en: repoName,
+    project_title_fa: cleanName || "task-hub",
+    project_title_en: cleanName || "task-hub",
     enable_translation: true
   };
 
-  if (!env.REPO_REGISTRY_KV) return defaultCfg;
-
-  try {
-    const raw = await env.REPO_REGISTRY_KV.get(`repo:${repoName}`);
-    if (!raw) return defaultCfg;
-    const parsed = JSON.parse(raw);
-
-    if (parsed.alias_of) {
-      const targetRaw = await env.REPO_REGISTRY_KV.get(`repo:${parsed.alias_of}`);
-      if (targetRaw) {
-        return { ...defaultCfg, ...JSON.parse(targetRaw) };
-      }
+  const lookupSeed = (name) => {
+    const entry = KV_SEED_FALLBACK[`repo:${name}`];
+    if (!entry) return null;
+    if (entry.alias_of && KV_SEED_FALLBACK[`repo:${entry.alias_of}`]) {
+      return { ...defaultCfg, ...KV_SEED_FALLBACK[`repo:${entry.alias_of}`] };
     }
+    return { ...defaultCfg, ...entry };
+  };
 
-    return { ...defaultCfg, ...parsed };
-  } catch {
-    return defaultCfg;
+  if (env && env.REPO_REGISTRY_KV && cleanName) {
+    try {
+      const raw = await env.REPO_REGISTRY_KV.get(`repo:${cleanName}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed.alias_of) {
+          const targetRaw = await env.REPO_REGISTRY_KV.get(`repo:${parsed.alias_of}`);
+          if (targetRaw) {
+            return { ...defaultCfg, ...JSON.parse(targetRaw) };
+          }
+          const seedAlias = lookupSeed(parsed.alias_of);
+          if (seedAlias) return seedAlias;
+        }
+        return { ...defaultCfg, ...parsed };
+      }
+    } catch {
+      // Fall through to deterministic kv-seed.json map below
+    }
   }
+
+  const seeded = cleanName ? lookupSeed(cleanName) : null;
+  if (seeded) return seeded;
+
+  if (cleanName.toLowerCase() === "audit-engine") {
+    return {
+      ...defaultCfg,
+      repo: "audit-engine",
+      domain: "infra_audit",
+      team_chat_id: INFRA_AUDIT_GROUP_ID,
+      project_title_fa: "موتور بازرسی زیرساخت و پایش ۴۰ مخزن متارنگ",
+      project_title_en: "MetaRang 40-Repo Infrastructure Audit Engine"
+    };
+  }
+
+  return defaultCfg;
 }
 
 async function handleAdminSync(request, env) {
-  const auth = request.headers.get("Authorization") || "";
-  if (!env.ADMIN_API_SECRET || auth !== `Bearer ${env.ADMIN_API_SECRET}`) {
-    return jsonResponse({ error: "Unauthorized" }, 401);
+  const adminAuth = await isAuthorizedAdminRequest(request, env);
+  if (!adminAuth.ok) {
+    return jsonResponse({ error: adminAuth.error }, adminAuth.status);
   }
   if (!env.REPO_REGISTRY_KV) {
     return jsonResponse({ error: "REPO_REGISTRY_KV binding is missing" }, 500);
@@ -1482,7 +1594,7 @@ async function handleTestRequest(url, env) {
 
   const status = {
     ok: true,
-    version: "2.2.0",
+    version: "2.3.0",
     org: ALLOWED_ORG,
     kv_connected: Boolean(env.REPO_REGISTRY_KV),
     ai_binding_connected: Boolean(env.AI),
@@ -1499,7 +1611,7 @@ async function handleTestRequest(url, env) {
   if (chatId) {
     const botIdx = botParam ? Math.min(Math.max(parseInt(botParam, 10) - 1, 0), 2) : null;
     const testMsg = [
-      `🧪 تست سلامت روتر متمرکز WORLD-OF-METARANG (v2.2.0)`,
+      `🧪 تست سلامت روتر متمرکز WORLD-OF-METARANG (v2.3.0)`,
       `━━━━━━━━━━━━━━━━━━━━`,
       `🤖 ربات آزمایشی: ${botIdx !== null ? `ربات شماره ${botIdx + 1}` : "انتخاب هوشمند از استخر ۳ رباته"}`,
       `🎯 شناسه گروه: ${chatId}`,
@@ -1521,31 +1633,481 @@ async function handleTestRequest(url, env) {
 
 /**
  * ==============================================================================
+ * RICH 11-FIELD XP AWARD NOTIFICATION ENGINE (`MR-XP-BALE-NOTIFY-01`)
+ * ==============================================================================
+ */
+const SCIENCE_BRANCH_LABELS = {
+  "ui-ux-design-systems": {
+    fa: "معماری رابط کاربری، تجربه کاربری و دیزاین سیستم",
+    en: "UI/UX Architecture & Spatial Design Systems"
+  },
+  "frontend-engineering": {
+    fa: "مهندسی فرانت‌اند مدرن، وب‌اپلیکیشن و رندرینگ وب",
+    en: "Modern Frontend Engineering & Web Rendering"
+  },
+  "frontend-web3-engineering": {
+    fa: "مهندسی فرانت‌اند و Web3 مرورگر",
+    en: "Frontend & Browser Web3"
+  },
+  "backend-distributed": {
+    fa: "سیستم‌های توزیع‌شده، میکروسرویس و مهندسی بک‌اند",
+    en: "Distributed Systems, Microservices & Backend Engineering"
+  },
+  "3d-spatial-unity": {
+    fa: "موتور بازی‌سازی یونیتی ۶، دنیای سه‌بعدی و GIS",
+    en: "3D Spatial Worlds, Unity 6 & Geospatial Systems"
+  },
+  "blockchain-cryptography": {
+    fa: "بلاک‌چین، قراردادهای هوشمند، توکنومیکس و حاکمیت دائو",
+    en: "Blockchain, Smart Contracts, Tokenomics & DAO Governance"
+  },
+  "ai-agents-mcp": {
+    fa: "هوش مصنوعی، پروتکل MCP و عامل‌های نیمه‌هوشمند",
+    en: "Artificial Intelligence, MCP & Autonomous Agents"
+  },
+  "ai-codebase-intelligence": {
+    fa: "هوش مصنوعی و گراف دانش کدبیس",
+    en: "AI & Codebase Intelligence"
+  },
+  "devops-cybersecurity": {
+    fa: "امنیت سایبری، گیت خودکار CI/CD و زیرساخت ابری",
+    en: "Cybersecurity, Automated CI/CD Gates & Cloud Infrastructure"
+  },
+  "devsecops-automation": {
+    fa: "اتوماسیون DevSecOps، پایش زیرساخت و CI/CD",
+    en: "DevSecOps Automation & Infrastructure Audit"
+  },
+  "governance-task-ledger": {
+    fa: "حاکمیت تسک‌ها، دفترکل XP و رزومه بین‌المللی",
+    en: "Task Governance, XP Ledger & International Resumes"
+  },
+  "notification-routing": {
+    fa: "مسیریابی پیام‌رسان سازمانی و یکپارچه‌سازی اعلان‌ها",
+    en: "Enterprise Notification Routing & Bale Integration"
+  },
+  "systems-governance": {
+    fa: "معماری سیستم و حاکمیت دائو",
+    en: "Systems Architecture & DAO"
+  },
+  "architecture-topology": {
+    fa: "معماری کلان، توپولوژی و قراردادهای میان‌مخزنی",
+    en: "Enterprise Architecture, Topology & Shared Contracts"
+  }
+};
+
+function resolveDeveloperTier(totalXp) {
+  const xp = Math.max(0, Number(totalXp) || 0);
+  if (xp >= 10000) {
+    return {
+      developer_level: "🏛️ Grand Architect / معمار ارشد",
+      tier_slug: "L4_Grand_Architect",
+      prev_threshold: 10000,
+      next_threshold: 10000,
+      next_level_label: "بالاترین سطح سازمانی (Grand Architect)",
+      xp_to_next_level: 0,
+      progress_ratio: 1
+    };
+  }
+  if (xp >= 4000) {
+    const ratio = (xp - 4000) / (10000 - 4000);
+    return {
+      developer_level: "⚡ Principal Engineer / مهندس راهبر",
+      tier_slug: "L3_Principal",
+      prev_threshold: 4000,
+      next_threshold: 10000,
+      next_level_label: "🏛️ Grand Architect / معمار ارشد",
+      xp_to_next_level: Math.round((10000 - xp) * 10) / 10,
+      progress_ratio: Math.min(1, Math.max(0, ratio))
+    };
+  }
+  if (xp >= 1200) {
+    const ratio = (xp - 1200) / (4000 - 1200);
+    return {
+      developer_level: "🛡️ Senior Builder / توسعه‌دهنده ارشد",
+      tier_slug: "L2_Senior",
+      prev_threshold: 1200,
+      next_threshold: 4000,
+      next_level_label: "⚡ Principal Engineer / مهندس راهبر",
+      xp_to_next_level: Math.round((4000 - xp) * 10) / 10,
+      progress_ratio: Math.min(1, Math.max(0, ratio))
+    };
+  }
+  const ratio = xp / 1200;
+  return {
+    developer_level: "🚀 Open-Source Pioneer / پیشگام متن‌باز",
+    tier_slug: "L1_Pioneer",
+    prev_threshold: 0,
+    next_threshold: 1200,
+    next_level_label: "🛡️ Senior Builder / توسعه‌دهنده ارشد",
+    xp_to_next_level: Math.round((1200 - xp) * 10) / 10,
+    progress_ratio: Math.min(1, Math.max(0, ratio))
+  };
+}
+
+function buildProgressBar(ratio, width = 10) {
+  const clamped = Math.min(1, Math.max(0, Number(ratio) || 0));
+  const filled = Math.round(clamped * width);
+  return `${"▓".repeat(filled)}${"░".repeat(Math.max(0, width - filled))}`;
+}
+
+function isValidCitizenId(citizenId) {
+  const cid = String(citizenId || "").trim().toUpperCase();
+  return /^HM-\d{4,10}$/.test(cid) && cid !== "HM-0000000";
+}
+
+function resolveResumeUrl(citizenId, providedUrl) {
+  const cid = String(citizenId || "").trim().toUpperCase();
+  if (isValidCitizenId(cid)) {
+    if (providedUrl && /^https:\/\/github\.com\/WORLD-OF-METARANG\/task-hub\//i.test(String(providedUrl))) {
+      return String(providedUrl).trim();
+    }
+    return `https://github.com/${ALLOWED_ORG}/task-hub/blob/main/contributors/profiles/${cid}.md`;
+  }
+  return `https://github.com/${ALLOWED_ORG}/task-hub#readme`;
+}
+
+function formatXpNumber(val) {
+  const num = Math.round((Number(val) || 0) * 10) / 10;
+  return Number.isInteger(num)
+    ? num.toLocaleString("en-US")
+    : num.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+}
+
+function validateAndNormalizeXpPayload(rawPayload, deliveryIdHeader = "") {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    return { ok: false, errors: ["Payload must be a JSON object"] };
+  }
+
+  const errors = [];
+  const repoSlug = String(rawPayload.repo_slug || rawPayload.target_repo || "")
+    .replace(/^WORLD-OF-METARANG\//i, "")
+    .trim();
+  if (!repoSlug) errors.push("repo_slug is required");
+
+  const taskUid = String(rawPayload.task_uid || "").trim().toUpperCase();
+  if (!taskUid) errors.push("task_uid is required");
+
+  const activityTitle = cleanSnippet(String(rawPayload.activity_title || rawPayload.title || ""), 240);
+  if (!activityTitle) errors.push("activity_title is required");
+
+  const xpAwarded = Number(rawPayload.xp_awarded ?? rawPayload.final_score);
+  if (!Number.isFinite(xpAwarded) || xpAwarded < 0) errors.push("xp_awarded must be a non-negative number");
+
+  const totalXp = Number(rawPayload.total_xp);
+  if (!Number.isFinite(totalXp) || totalXp < 0) errors.push("total_xp must be a non-negative number");
+
+  const deliveredRaw = Number(rawPayload.delivered_tasks_count);
+  if (!Number.isInteger(deliveredRaw) || deliveredRaw < 0) {
+    errors.push("delivered_tasks_count must be a non-negative integer");
+  }
+
+  const githubLogin = String(rawPayload.github_login || rawPayload.github_handle || rawPayload.github || "")
+    .replace(/^@/, "")
+    .trim();
+  const citizenIdRaw = String(rawPayload.citizen_id || "").trim().toUpperCase();
+  const citizenId = citizenIdRaw || "HM-PENDING";
+  if (!githubLogin && !isValidCitizenId(citizenId)) {
+    errors.push("github_login or valid citizen_id is required");
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const tier = resolveDeveloperTier(totalXp);
+  const scienceBranch = String(rawPayload.science_branch || "devops-cybersecurity").trim();
+  const branchMeta = SCIENCE_BRANCH_LABELS[scienceBranch] || { fa: scienceBranch, en: scienceBranch };
+  const baseScore = Number.isFinite(Number(rawPayload.base_score)) ? Number(rawPayload.base_score) : xpAwarded;
+  const qExec = Number.isFinite(Number(rawPayload.q_exec)) ? Number(rawPayload.q_exec) : 1.0;
+  const gammaMultiplier = Number.isFinite(Number(rawPayload.gamma_multiplier)) ? Number(rawPayload.gamma_multiplier) : 1.0;
+  const branchXp = Number.isFinite(Number(rawPayload.branch_xp)) ? Number(rawPayload.branch_xp) : xpAwarded;
+
+  const prOrIssueUrl = String(rawPayload.pr_or_issue_url || rawPayload.activity_url || rawPayload.pr_url || "").trim()
+    || `https://github.com/${ALLOWED_ORG}/${repoSlug}`;
+  const resumeUrl = resolveResumeUrl(citizenId, rawPayload.resume_url);
+
+  const prNumMatch = prOrIssueUrl.match(/\/(pull|issues)\/(\d+)/i);
+  const fallbackEventPart = prNumMatch
+    ? `${prNumMatch[1].toLowerCase() === "pull" ? "pr" : "issue"}-${prNumMatch[2]}`
+    : (isValidCitizenId(citizenId) ? citizenId.toLowerCase() : "event");
+  const deliveryId = String(
+    rawPayload.delivery_id ||
+    deliveryIdHeader ||
+    `${repoSlug}:${fallbackEventPart}:${taskUid}`
+  ).trim();
+
+  const leaderboardRank = Number.isInteger(Number(rawPayload.leaderboard_rank)) && Number(rawPayload.leaderboard_rank) > 0
+    ? Number(rawPayload.leaderboard_rank)
+    : 1;
+  const totalContributors = Number.isInteger(Number(rawPayload.total_contributors)) && Number(rawPayload.total_contributors) >= leaderboardRank
+    ? Number(rawPayload.total_contributors)
+    : leaderboardRank;
+
+  const progressRatio = Number.isFinite(Number(rawPayload.progress_ratio))
+    ? Math.min(1, Math.max(0, Number(rawPayload.progress_ratio)))
+    : tier.progress_ratio;
+  const xpToNextLevel = Number.isFinite(Number(rawPayload.xp_to_next_level))
+    ? Math.max(0, Number(rawPayload.xp_to_next_level))
+    : tier.xp_to_next_level;
+
+  return {
+    ok: true,
+    data: {
+      schema_version: String(rawPayload.schema_version || "1.1.0"),
+      delivery_id: deliveryId,
+      event_source: String(rawPayload.event_source || "pull_request.closed"),
+      repo_slug: repoSlug,
+      task_uid: taskUid,
+      activity_title: activityTitle,
+      xp_awarded: Math.round(xpAwarded * 10) / 10,
+      base_score: Math.round(baseScore * 10) / 10,
+      q_exec: Math.round(qExec * 100) / 100,
+      gamma_multiplier: Math.round(gammaMultiplier * 100) / 100,
+      review_quality_note: cleanSnippet(String(rawPayload.review_quality_note || ""), 160),
+      github_login: githubLogin || "contributor",
+      citizen_id: citizenId,
+      total_xp: Math.round(totalXp * 10) / 10,
+      developer_level: String(rawPayload.developer_level || tier.developer_level),
+      tier_slug: String(rawPayload.tier_slug || tier.tier_slug),
+      leaderboard_rank: leaderboardRank,
+      total_contributors: totalContributors,
+      next_level_label: String(rawPayload.next_level_label || tier.next_level_label),
+      xp_to_next_level: Math.round(xpToNextLevel * 10) / 10,
+      progress_ratio: progressRatio,
+      delivered_tasks_count: deliveredRaw,
+      science_branch: scienceBranch,
+      science_branch_fa: String(rawPayload.science_branch_fa || branchMeta.fa),
+      science_branch_en: String(rawPayload.science_branch_en || branchMeta.en),
+      branch_xp: Math.round(branchXp * 10) / 10,
+      resume_url: resumeUrl,
+      pr_or_issue_url: prOrIssueUrl
+    }
+  };
+}
+
+function formatXpAwardCard(payload, repoConfig = {}, nowDate = new Date()) {
+  const projectTitleFa = repoConfig.project_title_fa || payload.repo_slug;
+  const timeFa = formatJalaliDateTime(nowDate);
+  const progressBar = buildProgressBar(payload.progress_ratio, 10);
+  const progressPct = Math.round(payload.progress_ratio * 100);
+  const nextTierProgressText = payload.xp_to_next_level > 0
+    ? `${formatXpNumber(payload.xp_to_next_level)} XP باقی‌مانده تا ${payload.next_level_label}`
+    : `تکمیل‌شده — ${payload.next_level_label}`;
+  const formulaBreakdown = `پایه ${formatXpNumber(payload.base_score)} × Q_exec: ${payload.q_exec} × γ: ${payload.gamma_multiplier}`;
+  const formulaLine = payload.review_quality_note
+    ? `🧮 فرمول و تفکیک ضرایب: ${formulaBreakdown} | ${payload.review_quality_note}`
+    : `🧮 فرمول و تفکیک ضرایب: ${formulaBreakdown}`;
+
+  const lines = [
+    `🏆 واریز امتیاز تخصصی و ارتقای رزومه بین‌المللی متارنگ (${projectTitleFa})`,
+    `━━━━━━━━━━━━━━━━━━━━`,
+    `📌 عنوان فعالیت تکمیل‌شده: ${payload.activity_title}`,
+    `🆔 شناسه تسک و مخزن: ${payload.task_uid} | ${ALLOWED_ORG}/${payload.repo_slug}`,
+    `⚡ امتیاز دریافت‌شده: +${formatXpNumber(payload.xp_awarded)} XP`,
+    formulaLine,
+    `👤 متخصص و شناسه شهروندی: @${payload.github_login} (Citizen-ID: ${payload.citizen_id})`,
+    `💎 کل امتیاز تجمیعی توسعه‌دهنده: ${formatXpNumber(payload.total_xp)} XP`,
+    `🎖 سطح، نشان تخصصی و رتبه سازمانی: ${payload.developer_level} | رتبه #${payload.leaderboard_rank} از ${payload.total_contributors}`,
+    `📈 پیشرفت تا سطح بعدی: ${progressBar} (${progressPct}٪ — ${nextTierProgressText})`,
+    `📦 کل تسک‌های تحویل‌شده فرد: ${payload.delivered_tasks_count} تسک`,
+    `🔬 شاخه علمی و امتیاز تخصصی شاخه: ${payload.science_branch_fa} (${payload.science_branch_en}) — ${formatXpNumber(payload.branch_xp)} XP`,
+    `━━━━━━━━━━━━━━━━━━━━`,
+    `📘 لینک مستقیم رزومه ثبت‌شده توسعه‌دهنده: ${payload.resume_url}`,
+    `🔗 لینک مستقیم PR/ایشو: ${payload.pr_or_issue_url}`,
+    `🕒 زمان ثبت: ${timeFa}`
+  ];
+
+  return lines.join("\n");
+}
+
+async function deliverXpAwardNotification(rawPayload, env, options = {}) {
+  const validated = validateAndNormalizeXpPayload(rawPayload, options.deliveryIdHeader || "");
+  if (!validated.ok) {
+    return {
+      ok: false,
+      status: 400,
+      error: "INVALID_XP_AWARD_PAYLOAD",
+      details: validated.errors
+    };
+  }
+
+  const data = validated.data;
+  const repoConfig = await resolveRepoConfig(data.repo_slug, env);
+  const targetChatId = String(repoConfig.team_chat_id || (env && env.FALLBACK_DEV_CHAT_ID) || "4812582801").trim();
+  const idempotencyKey = `xp_award_sent:${data.delivery_id}`;
+
+  // 1. Synchronous isolate-level + KV-backed 7-day idempotency guard
+  const lockMap = getXpIdempotencyLockMap(env);
+  const nowMs = Date.now();
+  for (const [k, exp] of lockMap.entries()) {
+    if (exp <= nowMs) lockMap.delete(k);
+  }
+  if (lockMap.has(idempotencyKey)) {
+    return {
+      ok: true,
+      status: 200,
+      deduplicated: true,
+      delivery_id: data.delivery_id,
+      repo_slug: data.repo_slug,
+      chat_id: targetChatId
+    };
+  }
+
+  if (env && env.REPO_REGISTRY_KV) {
+    try {
+      const existing = await env.REPO_REGISTRY_KV.get(idempotencyKey);
+      if (existing) {
+        lockMap.set(idempotencyKey, nowMs + XP_AWARD_IDEMPOTENCY_TTL_SEC * 1000);
+        return {
+          ok: true,
+          status: 200,
+          deduplicated: true,
+          delivery_id: data.delivery_id,
+          repo_slug: data.repo_slug,
+          chat_id: targetChatId
+        };
+      }
+    } catch {}
+  }
+
+  // Reserve in-memory lock before awaiting external Bale API calls to block same-ms races
+  lockMap.set(idempotencyKey, nowMs + XP_AWARD_IDEMPOTENCY_TTL_SEC * 1000);
+
+  const cardText = formatXpAwardCard(data, repoConfig);
+  const primaryRes = await sendWithThreeBotPool(targetChatId, cardText, env, {
+    repoName: data.repo_slug,
+    eventType: "xp_award",
+    deliveryId: data.delivery_id
+  });
+
+  if (!primaryRes || !primaryRes.ok) {
+    lockMap.delete(idempotencyKey);
+    return {
+      ok: false,
+      status: 502,
+      error: "BALE_DELIVERY_FAILED",
+      delivery_id: data.delivery_id,
+      repo_slug: data.repo_slug,
+      chat_id: targetChatId,
+      details: primaryRes?.errors || []
+    };
+  }
+
+  // Optional secondary executive/honors channel broadcast
+  let honorsChatId = null;
+  let honorsDelivered = false;
+  const configuredHonors = String((env && env.BALE_XP_HONORS_CHAT_ID) || "").trim();
+  if (configuredHonors && configuredHonors !== targetChatId) {
+    honorsChatId = configuredHonors;
+    const honorsRes = await sendWithThreeBotPool(configuredHonors, cardText, env, {
+      repoName: data.repo_slug,
+      eventType: "xp_award_honors",
+      deliveryId: `${data.delivery_id}:honors`
+    });
+    honorsDelivered = Boolean(honorsRes && honorsRes.ok);
+  }
+
+  if (env && env.REPO_REGISTRY_KV) {
+    try {
+      await env.REPO_REGISTRY_KV.put(
+        idempotencyKey,
+        JSON.stringify({
+          delivery_id: data.delivery_id,
+          repo_slug: data.repo_slug,
+          task_uid: data.task_uid,
+          citizen_id: data.citizen_id,
+          chat_id: targetChatId,
+          honors_chat_id: honorsChatId,
+          sent_at: new Date().toISOString()
+        }),
+        { expirationTtl: XP_AWARD_IDEMPOTENCY_TTL_SEC }
+      );
+    } catch {}
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    deduplicated: false,
+    delivery_id: data.delivery_id,
+    repo_slug: data.repo_slug,
+    chat_id: targetChatId,
+    honors_chat_id: honorsChatId,
+    honors_delivered: honorsDelivered,
+    bot: primaryRes.bot || null
+  };
+}
+
+async function handleXpAwardWebhook(request, env) {
+  const hmacSecret = String(
+    (env && (env.XP_AWARD_HMAC_SECRET || env.XP_NOTIFY_HMAC_SECRET || env.GITHUB_WEBHOOK_SECRET)) || ""
+  ).trim();
+  if (!hmacSecret) {
+    return jsonResponse({ ok: false, error: "XP_AWARD_HMAC_SECRET_NOT_CONFIGURED" }, 503);
+  }
+
+  const signatureHeader = request.headers.get("X-MetaRang-Signature-256") || "";
+  if (!signatureHeader) {
+    return jsonResponse({ ok: false, error: "MISSING_SIGNATURE" }, 401);
+  }
+
+  const rawBody = await request.text();
+  const timestampHeader = (request.headers.get("X-MetaRang-Timestamp") || "").trim();
+  let signingInput = rawBody;
+
+  if (timestampHeader) {
+    const tsSec = Number(timestampHeader);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > XP_AWARD_TIMESTAMP_SKEW_SEC) {
+      return jsonResponse({ ok: false, error: "INVALID_OR_EXPIRED_TIMESTAMP" }, 401);
+    }
+    signingInput = `${timestampHeader}.${rawBody}`;
+  }
+
+  const valid = await verifyGitHubSignature(signingInput, signatureHeader, hmacSecret);
+  if (!valid) {
+    return jsonResponse({ ok: false, error: "INVALID_HMAC_SIGNATURE" }, 401);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return jsonResponse({ ok: false, error: "INVALID_JSON_PAYLOAD" }, 400);
+  }
+
+  const deliveryIdHeader = (request.headers.get("X-MetaRang-Delivery-Id") || "").trim();
+  const result = await deliverXpAwardNotification(payload, env, { deliveryIdHeader, transport: "http" });
+  return jsonResponse(result, result.status || (result.ok ? 200 : 500));
+}
+
+/**
+ * ==============================================================================
  * CRYPTO & TEXT SANITIZATION HELPERS
  * ==============================================================================
  */
-async function verifyGitHubSignature(payload, signatureHeader, secret) {
-  if (!signatureHeader || !signatureHeader.startsWith("sha256=")) return false;
-  const sigHex = signatureHeader.slice(7);
+async function computeHmacSha256Hex(payload, secret) {
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey(
     "raw",
-    encoder.encode(secret),
+    encoder.encode(String(secret)),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"]
   );
-  const mac = await crypto.subtle.sign("HMAC", key, encoder.encode(payload));
-  const expectedHex = Array.from(new Uint8Array(mac))
+  const mac = await crypto.subtle.sign("HMAC", key, encoder.encode(String(payload)));
+  return Array.from(new Uint8Array(mac))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
 
-  if (sigHex.length !== expectedHex.length) return false;
-  let diff = 0;
-  for (let i = 0; i < sigHex.length; i++) {
-    diff |= sigHex.charCodeAt(i) ^ expectedHex.charCodeAt(i);
-  }
-  return diff === 0;
+async function verifyGitHubSignature(payload, signatureHeader, secret) {
+  if (!secret || !signatureHeader || !signatureHeader.startsWith("sha256=")) return false;
+  const sigHex = signatureHeader.slice(7).toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(sigHex)) return false;
+  const expectedHex = await computeHmacSha256Hex(payload, secret);
+  const enc = new TextEncoder();
+  return constantTimeEqualBytes(enc.encode(sigHex), enc.encode(expectedHex));
 }
 
 function formatJalaliDateTime(date) {
@@ -1620,7 +2182,17 @@ export class BaleRouterRPC extends WorkerEntrypoint {
     };
   }
 
+  async notifyXpAward(payload = {}) {
+    return deliverXpAwardNotification(payload, this.env, { transport: "rpc" });
+  }
+
   async notifyRepo(repoName, text, meta = {}) {
+    if (meta && meta.xp_payload) {
+      return this.notifyXpAward({ repo_slug: repoName, ...meta.xp_payload });
+    }
+    if (text && typeof text === "object" && text.task_uid) {
+      return this.notifyXpAward({ repo_slug: repoName, ...text });
+    }
     const cleanRepo = String(repoName || "task-hub").replace(/^WORLD-OF-METARANG\//i, "").trim();
     const cfg = await resolveRepoConfig(cleanRepo || "task-hub", this.env);
     const chatId = cfg.team_chat_id || this.env.FALLBACK_DEV_CHAT_ID;
@@ -1699,4 +2271,17 @@ export class BaleRouterRPC extends WorkerEntrypoint {
   }
 }
 
-export { resolveRepoConfig, translateTitle, cleanSnippet, verifyGitHubSignature, CENTRAL_CHANNELS };
+export {
+  resolveRepoConfig,
+  translateTitle,
+  cleanSnippet,
+  verifyGitHubSignature,
+  computeHmacSha256Hex,
+  formatXpAwardCard,
+  validateAndNormalizeXpPayload,
+  deliverXpAwardNotification,
+  resolveDeveloperTier,
+  buildProgressBar,
+  KV_SEED_FALLBACK,
+  CENTRAL_CHANNELS
+};

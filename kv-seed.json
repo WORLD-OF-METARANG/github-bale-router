@@ -265,5 +265,11 @@
     "project_title_fa": "اسناد معماری کلان و RFCهای اجرایی متارنگ",
     "project_title_en": "MetaRang Executive Architecture RFCs",
     "enable_translation": true
+  },
+  "repo:audit-engine": {
+    "team_chat_id": "6129972728",
+    "project_title_fa": "موتور بازرسی زیرساخت و پایش ۴۰ مخزن متارنگ",
+    "project_title_en": "MetaRang 40-Repo Infrastructure Audit Engine",
+    "enable_translation": true
   }
 }

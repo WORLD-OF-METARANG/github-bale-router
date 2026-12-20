@@ -1,0 +1,94 @@
+name: Deploy Cloudflare Worker & Sync KV
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "worker.js"
+      - "wrangler.toml"
+      - "kv-seed.json"
+      - "package*.json"
+      - ".github/workflows/deploy-worker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Run router unit tests
+        run: npm test
+
+      - name: Deploy metarang-github-bale-router to Cloudflare
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN secret is required to deploy metarang-github-bale-router."
+            exit 1
+          fi
+          DEPLOY_OUT=$(npx --yes wrangler@3 deploy 2>&1)
+          printf '%s\n' "$DEPLOY_OUT"
+          WORKER_URL=$(printf '%s\n' "$DEPLOY_OUT" | grep -oE 'https://[a-zA-Z0-9._-]+\.workers\.dev' | head -n1 || true)
+          if [ -n "$WORKER_URL" ]; then
+            echo "worker_url=$WORKER_URL" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sync Worker secrets without echoing values
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          XP_AWARD_HMAC_SECRET: ${{ secrets.XP_AWARD_HMAC_SECRET }}
+          ADMIN_SYNC_TOKEN: ${{ secrets.ADMIN_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${XP_AWARD_HMAC_SECRET:-}" ]; then
+            printf '%s' "$XP_AWARD_HMAC_SECRET" | npx --yes wrangler@3 secret put XP_AWARD_HMAC_SECRET
+            echo "Synced XP_AWARD_HMAC_SECRET to Cloudflare Worker."
+          else
+            echo "XP_AWARD_HMAC_SECRET not provided in secrets; skipping sync."
+          fi
+          if [ -n "${ADMIN_SYNC_TOKEN:-}" ]; then
+            printf '%s' "$ADMIN_SYNC_TOKEN" | npx --yes wrangler@3 secret put ADMIN_SYNC_TOKEN
+            echo "Synced ADMIN_SYNC_TOKEN to Cloudflare Worker."
+          else
+            echo "ADMIN_SYNC_TOKEN not provided in secrets; skipping sync."
+          fi
+
+      - name: Sync kv-seed.json (40 repos) to /admin/sync-repos
+        env:
+          ROUTER_WORKER_URL: ${{ vars.ROUTER_WORKER_URL || secrets.ROUTER_WORKER_URL || steps.deploy.outputs.worker_url }}
+          ADMIN_SYNC_TOKEN: ${{ secrets.ADMIN_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          TARGET_URL="${ROUTER_WORKER_URL%/}"
+          if [ -z "$TARGET_URL" ] || [ -z "${ADMIN_SYNC_TOKEN:-}" ]; then
+            echo "ROUTER_WORKER_URL or ADMIN_SYNC_TOKEN unavailable; skipping automatic KV sync."
+            exit 0
+          fi
+          sleep 2
+          curl -fsS --retry 3 --retry-delay 2 -X POST "${TARGET_URL}/admin/sync-repos" \
+            -H "Authorization: Bearer ${ADMIN_SYNC_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data-binary @kv-seed.json
+          echo ""
+          echo "Successfully synced kv-seed.json to ${TARGET_URL}/admin/sync-repos."
