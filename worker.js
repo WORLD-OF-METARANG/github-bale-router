@@ -104,11 +104,10 @@ async function shouldSuppressDuplicateBaleMessage(chatIdArg, msgArg, envArg, eve
   // routine CI/webhook events rely solely on isolate memory (0 KV writes).
   const normalizedEvent = String(eventType || "").trim().toLowerCase();
   if (KV_SEMANTIC_DEDUP_EVENTS.has(normalizedEvent) && envArg && envArg.REPO_REGISTRY_KV) {
-    try {
-      const existing = await envArg.REPO_REGISTRY_KV.get(semKey);
-      if (existing) return true;
-      await envArg.REPO_REGISTRY_KV.put(semKey, "1", { expirationTtl: 180 });
-    } catch {}
+    const safeKv = createSafeKV(envArg);
+    const existing = await safeKv.get(semKey);
+    if (existing) return true;
+    await safeKv.put(semKey, "1", { expirationTtl: 180 });
   }
   return false;
 }
@@ -122,6 +121,35 @@ const ENV_KV_XP_LOCKS = new WeakMap();
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 import KV_SEED_FALLBACK from "./kv-seed.json" with { type: "json" };
+import {
+  createSafeKV,
+  isKvQuotaError,
+  computeNextUtcMidnightMs,
+  resetSafeKvGlobalState,
+  SAFE_KV_MAX_KEYS,
+} from "./src/safe-kv.js";
+import {
+  handleBaleBotWebhook,
+  dispatchToSubscribedGroups,
+  renderSubscriptionCard,
+  matchSubscriptionForEvent,
+  evaluateGroupRateLimit,
+  flushPendingGroupDigest,
+  buildConfigMenuMessage,
+  buildSampleEventForConfig,
+  loadGroupSubscription,
+  saveGroupSubscription,
+  loadGroupSubsIndex,
+  getAllActiveGroupSubscriptions,
+  verifyBaleGroupAdmin,
+  createDefaultGroupSubscription,
+  resetDynamicUiGlobalState,
+  PRESET_TEMPLATES,
+  CUSTOM_FIELD_CATALOG,
+  EVENT_TYPE_CATALOG,
+  SCIENCE_BRANCH_CATALOG,
+  MAX_SUBSCRIPTIONS_PER_GROUP,
+} from "./src/dynamic-bot-ui.js";
 
 function getXpIdempotencyLockMap(envObj) {
   if (!isMockTestEnv(envObj)) {
@@ -207,25 +235,27 @@ async function recordVerifiedBaleReceipt(env, receipt) {
   if (!shouldPersistReceiptToKv(receipt)) return;
 
   try {
+    const safeKv = createSafeKV(env);
     if (receipt.disc_number) {
-      await env.REPO_REGISTRY_KV.put(
+      await safeKv.put(
         `bale_disc_delivered:${receipt.disc_number}`,
         JSON.stringify(receipt),
         { expirationTtl: 604800 }
       );
     }
     const listKey = receipt.delivered_ok ? "bale_recent_receipts" : "bale_failed_deliveries";
-    const rawList = await env.REPO_REGISTRY_KV.get(listKey);
+    const rawList = await safeKv.get(listKey);
     const arr = rawList ? JSON.parse(rawList) : [];
     arr.unshift(receipt);
-    await env.REPO_REGISTRY_KV.put(listKey, JSON.stringify(arr.slice(0, 50)), { expirationTtl: 604800 });
+    await safeKv.put(listKey, JSON.stringify(arr.slice(0, 50)), { expirationTtl: 604800 });
   } catch {}
 }
 
 async function getMergedAuditReceipts(env) {
   const state = getIsolateRouterState(env);
-  const recentRaw = env?.REPO_REGISTRY_KV ? await env.REPO_REGISTRY_KV.get("bale_recent_receipts") : null;
-  const failedRaw = env?.REPO_REGISTRY_KV ? await env.REPO_REGISTRY_KV.get("bale_failed_deliveries") : null;
+  const safeKv = createSafeKV(env);
+  const recentRaw = env?.REPO_REGISTRY_KV ? await safeKv.get("bale_recent_receipts") : null;
+  const failedRaw = env?.REPO_REGISTRY_KV ? await safeKv.get("bale_failed_deliveries") : null;
   const mergeList = (memArr, kvRaw) => {
     const kvArr = kvRaw ? JSON.parse(kvRaw) : [];
     const seen = new Set();
@@ -337,15 +367,17 @@ export default {
           headers: { "Content-Type": "application/json; charset=utf-8" },
         });
       }
+      const safeKv = createSafeKV(env);
       const mergedReceipts = await getMergedAuditReceipts(env);
       const discParam = reqUrl.searchParams.get("disc");
       const discReceiptRaw = (discParam && env.REPO_REGISTRY_KV)
-        ? await env.REPO_REGISTRY_KV.get(`bale_disc_delivered:${discParam}`)
+        ? await safeKv.get(`bale_disc_delivered:${discParam}`)
         : null;
       return new Response(JSON.stringify({
         ok: true,
         infra_audit_group_id: INFRA_AUDIT_GROUP_ID,
         bots_configured: [Boolean(env.BALE_BOT_TOKEN_1), Boolean(env.BALE_BOT_TOKEN_2), Boolean(env.BALE_BOT_TOKEN_3)].filter(Boolean).length,
+        safe_kv: safeKv.getStatus(),
         recent_delivered: mergedReceipts.recent_delivered,
         recent_failed: mergedReceipts.recent_failed,
         queried_discussion_receipt: discReceiptRaw ? JSON.parse(discReceiptRaw) : null,
@@ -356,6 +388,13 @@ export default {
     }
 
     const url = new URL(request.url);
+
+    // 0. Authenticated Interactive Bale Bot Webhook Endpoint (`gov` / `ci` / `sec`)
+    // POST /bale/webhook/:botRole (Header: X-Bale-Secret-Token / X-Telegram-Bot-Api-Secret-Token or ?secret=)
+    const baleWebhookMatch = url.pathname.match(/^\/bale\/webhook\/([a-z0-9_-]+)\/?$/i);
+    if (request.method === "POST" && baleWebhookMatch) {
+      return handleBaleBotWebhook(request, url, baleWebhookMatch[1], env);
+    }
 
     // 1. Authenticated Health & Specific Bot Delivery Test Endpoint (SEC-BR-01)
     // GET /?test=1&chat_id=<id>&bot=<1|2|3> (Header: Authorization: Bearer <ADMIN_SYNC_TOKEN>)
@@ -387,7 +426,7 @@ export default {
 
     // 4. GitHub Organization Webhook Endpoint
     if (request.method !== "POST") {
-      return jsonResponse({ status: "ok", service: "WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0" }, 200);
+      return jsonResponse({ status: "ok", service: "WORLD-OF-METARANG GitHub-to-Bale Router v2.4.0", safe_kv: createSafeKV(env).getStatus() }, 200);
     }
 
     const eventType = request.headers.get("X-GitHub-Event") || "";
@@ -1133,17 +1172,14 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
           ? `media_brief_sent:${disc.number}:${broadcastStamp}`
           : `media_brief_created:${disc.number}`;
         let alreadyDispatched = false;
+        const safeKv = createSafeKV(env);
         if (env.REPO_REGISTRY_KV) {
-          try {
-            alreadyDispatched = (await env.REPO_REGISTRY_KV.get(kvDedupKey)) === "1";
-          } catch {}
+          alreadyDispatched = (await safeKv.get(kvDedupKey)) === "1";
         }
 
         if (!alreadyDispatched) {
           if (env.REPO_REGISTRY_KV) {
-            try {
-              await env.REPO_REGISTRY_KV.put(kvDedupKey, "1", { expirationTtl: 604800 });
-            } catch {}
+            await safeKv.put(kvDedupKey, "1", { expirationTtl: 604800 });
           }
 
           const discNum = disc.number || "";
@@ -1290,10 +1326,12 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
   // DEDUPLICATE TARGETS & DISPATCH THROUGH 3-BOT POOL
   // ----------------------------------------------------------------------------
   const seenKeys = new Set();
+  const notifiedChatIds = new Set();
   for (const item of deliveries) {
     const dedupKey = `${item.chatId}::${item.text}`;
     if (seenKeys.has(dedupKey)) continue;
     seenKeys.add(dedupKey);
+    notifiedChatIds.add(String(item.chatId));
 
     await sendWithThreeBotPool(item.chatId, item.text, env, {
       repoName,
@@ -1301,6 +1339,231 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
       deliveryId
     });
   }
+
+  // ----------------------------------------------------------------------------
+  // FAN-OUT TO DYNAMICALLY SUBSCRIBED GROUPS (`/config` + Preset/Custom Fields)
+  // Skipped for routine push/star/fork/comment events (preserves 0 KV reads on pushes)
+  // ----------------------------------------------------------------------------
+  const dynamicEvent = buildDynamicEventFromGitHub({
+    eventType,
+    deliveryId,
+    payload,
+    repoName,
+    repoFullName,
+    repoUrl,
+    projectName,
+    timeFa,
+  });
+  if (dynamicEvent) {
+    await dispatchToSubscribedGroups(dynamicEvent, env, sendWithThreeBotPool, {
+      alreadyNotifiedChatIds: [...notifiedChatIds],
+    });
+  }
+}
+
+function buildDynamicEventFromGitHub({
+  eventType,
+  deliveryId,
+  payload,
+  repoName,
+  repoFullName,
+  repoUrl,
+  projectName,
+  timeFa,
+}) {
+  const senderLogin = payload?.sender?.login || "unknown";
+  if (eventType === "pull_request" && ["opened", "reopened", "closed"].includes(payload?.action)) {
+    const pr = payload.pull_request || {};
+    const isMerged = payload.action === "closed" && Boolean(pr.merged);
+    const badge = isMerged
+      ? "✅ پول‌ریکوئست مرج شد"
+      : payload.action === "closed"
+        ? "❌ پول‌ریکوئست بسته شد"
+        : payload.action === "reopened"
+          ? "♻️ پول‌ریکوئست بازگشایی شد"
+          : "🔀 پول‌ریکوئست باز شد";
+    const labels = (pr.labels || []).map((l) => l.name).filter(Boolean).join("، ");
+    const reviewers = formatPrReviewersLine(pr);
+    return {
+      event_category: "prs",
+      event_badge_fa: badge,
+      repo: repoName,
+      repo_full_name: repoFullName,
+      project_title_fa: projectName,
+      number: pr.number || null,
+      title: cleanSnippet(pr.title || "", 250),
+      title_fa_translation: "",
+      author: pr.user?.login || senderLogin,
+      timestamp: timeFa,
+      repo_link: pr.html_url || repoUrl,
+      labels,
+      assignees_reviewers: reviewers,
+      diff_stats: `+${pr.additions ?? 0} اضافه / -${pr.deletions ?? 0} حذف | ${pr.changed_files ?? 0} فایل (${pr.head?.ref || ""} ⬅️ ${pr.base?.ref || ""})`,
+      xp_tier: "",
+      description_excerpt: cleanSnippet(pr.body || "", 320),
+      delivery_id: deliveryId,
+    };
+  }
+
+  if (eventType === "issues" && ["opened", "reopened", "closed", "labeled"].includes(payload?.action)) {
+    const issue = payload.issue || {};
+    const labelNames = (issue.labels || []).map((l) => String(l.name || "").toLowerCase());
+    const rawLabels = (issue.labels || []).map((l) => l.name).filter(Boolean).join("، ");
+    const typeName = String(issue.type?.name || "").toLowerCase();
+    const issueTitle = String(issue.title || "");
+    const isSec =
+      ["security", "vulnerability", "cve", "امنیت"].includes(typeName) ||
+      labelNames.some((l) => l.includes("security") || l.includes("cve") || l.includes("vulnerability")) ||
+      issueTitle.toLowerCase().includes("[security]");
+    const isBug =
+      typeName === "bug" ||
+      labelNames.some((l) => l === "bug" || l.includes("kind:bug") || l.includes("type:bug") || l.includes("باگ")) ||
+      /\[bug\]/i.test(issueTitle);
+
+    if (payload.action === "labeled" && !isSec) return null;
+    const category = isSec ? "security_arbitration" : isBug ? "bug_issues" : "all_issues";
+    const badge = isSec
+      ? "🚨 هشدار امنیتی"
+      : isBug
+        ? (payload.action === "closed" ? "✅ باگ برطرف شد" : "🐛 باگ جدید")
+        : (payload.action === "closed" ? "✅ ایشو بسته شد" : "📋 ایشو جدید");
+    const assignees = (issue.assignees || []).map((a) => a.login).filter(Boolean).join("، ");
+    return {
+      event_category: category,
+      is_bug_issue: isBug,
+      event_badge_fa: badge,
+      repo: repoName,
+      repo_full_name: repoFullName,
+      project_title_fa: projectName,
+      number: issue.number || null,
+      title: cleanSnippet(issueTitle, 250),
+      title_fa_translation: "",
+      author: issue.user?.login || senderLogin,
+      timestamp: timeFa,
+      repo_link: issue.html_url || repoUrl,
+      labels: rawLabels,
+      assignees_reviewers: assignees,
+      diff_stats: "",
+      xp_tier: "",
+      description_excerpt: cleanSnippet(issue.body || "", 320),
+      delivery_id: deliveryId,
+    };
+  }
+
+  if (
+    eventType === "workflow_run" &&
+    payload?.action === "completed" &&
+    payload?.workflow_run?.conclusion === "failure"
+  ) {
+    const wf = payload.workflow_run || {};
+    return {
+      event_category: "ci_failures",
+      event_badge_fa: "⚠️ شکست ورکفلو CI/CD",
+      repo: repoName,
+      repo_full_name: repoFullName,
+      project_title_fa: projectName,
+      number: wf.run_number || null,
+      title: `${wf.name || "CI Workflow"} (${wf.head_branch || "main"})`,
+      title_fa_translation: "",
+      author: senderLogin,
+      timestamp: timeFa,
+      repo_link: wf.html_url || `${repoUrl}/actions`,
+      labels: "ci:failure",
+      assignees_reviewers: "",
+      diff_stats: "",
+      xp_tier: "",
+      description_excerpt: "",
+      delivery_id: deliveryId,
+    };
+  }
+
+  if (["code_scanning_alert", "secret_scanning_alert", "dependabot_alert"].includes(eventType)) {
+    const alert = payload.alert || {};
+    const ruleDesc =
+      alert.rule?.description ||
+      alert.secret_type_display_name ||
+      alert.security_advisory?.summary ||
+      "Security Alert";
+    return {
+      event_category: "security_arbitration",
+      event_badge_fa: `🚨 هشدار امنیتی (${eventType})`,
+      repo: repoName,
+      repo_full_name: repoFullName,
+      project_title_fa: projectName,
+      number: alert.number || null,
+      title: cleanSnippet(ruleDesc, 220),
+      title_fa_translation: "",
+      author: senderLogin,
+      timestamp: timeFa,
+      repo_link: alert.html_url || `${repoUrl}/security`,
+      labels: String(alert.rule?.security_severity_level || alert.security_vulnerability?.severity || "high").toUpperCase(),
+      assignees_reviewers: "",
+      diff_stats: "",
+      xp_tier: "",
+      description_excerpt: cleanSnippet(ruleDesc, 300),
+      delivery_id: deliveryId,
+    };
+  }
+
+  if (
+    eventType === "check_run" &&
+    payload?.action === "completed" &&
+    String(payload?.check_run?.name || "") === "governance-arbitration-quorum" &&
+    String(payload?.check_run?.conclusion || "").toLowerCase() === "failure"
+  ) {
+    const cr = payload.check_run || {};
+    const linkedPr = Array.isArray(cr.pull_requests) && cr.pull_requests.length ? cr.pull_requests[0] : {};
+    return {
+      event_category: "security_arbitration",
+      event_badge_fa: "⛔ وتوی شورای داوری حاکمیتی (VETO)",
+      repo: repoName,
+      repo_full_name: repoFullName,
+      project_title_fa: projectName,
+      number: linkedPr.number || null,
+      title: cleanSnippet(cr.output?.title || "governance-arbitration-quorum VETO", 220),
+      title_fa_translation: "",
+      author: senderLogin,
+      timestamp: timeFa,
+      repo_link: cr.html_url || repoUrl,
+      labels: "arbitration:veto",
+      assignees_reviewers: extractVetoArbitersFromBody(cr.output?.summary || "").join("، "),
+      diff_stats: "",
+      xp_tier: "",
+      description_excerpt: cleanSnippet(cr.output?.summary || "", 320),
+      delivery_id: deliveryId,
+    };
+  }
+
+  if (eventType === "discussion" && ["created", "edited"].includes(payload?.action)) {
+    const disc = payload.discussion || {};
+    const catSlug = disc.category?.slug || "general";
+    if (["active-media-status", "specialist-rankings"].includes(catSlug)) return null;
+    const discNum = disc.number || "";
+    const orgDiscUrl = discNum
+      ? `https://github.com/orgs/WORLD-OF-METARANG/discussions/${discNum}`
+      : (disc.html_url || `${repoUrl}/discussions`);
+    return {
+      event_category: "media_packages",
+      event_badge_fa: "📣 بسته خبری و رسانه",
+      repo: repoName,
+      repo_full_name: repoFullName,
+      project_title_fa: projectName,
+      number: discNum || null,
+      title: cleanSnippet(disc.title || "بسته خبری متارنگ", 240),
+      title_fa_translation: "",
+      author: disc.user?.login || senderLogin,
+      timestamp: timeFa,
+      repo_link: orgDiscUrl,
+      labels: catSlug,
+      assignees_reviewers: "",
+      diff_stats: "",
+      xp_tier: "",
+      description_excerpt: cleanSnippet(disc.body || "", 320),
+      delivery_id: deliveryId,
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -1484,7 +1747,8 @@ async function getGlossary(env) {
     };
   } else if (env.REPO_REGISTRY_KV) {
     try {
-      const raw = await env.REPO_REGISTRY_KV.get("config:translation_glossary");
+      const safeKv = createSafeKV(env);
+      const raw = await safeKv.get("config:translation_glossary");
       if (raw) {
         const parsed = JSON.parse(raw);
         resolved = {
@@ -1687,7 +1951,8 @@ async function resolveRepoConfig(repoName, env) {
   // 2. Fallback KV lookup (cached in isolate memory for 30 minutes) for dynamically added repos
   if (env && env.REPO_REGISTRY_KV && cleanName) {
     try {
-      const raw = await env.REPO_REGISTRY_KV.get(`repo:${cleanName}`);
+      const safeKv = createSafeKV(env);
+      const raw = await safeKv.get(`repo:${cleanName}`);
       if (raw) {
         const parsed = JSON.parse(raw);
         let resolvedCfg = { ...defaultCfg, ...parsed };
@@ -1696,7 +1961,7 @@ async function resolveRepoConfig(repoName, env) {
           if (seedAlias) {
             resolvedCfg = seedAlias;
           } else {
-            const targetRaw = await env.REPO_REGISTRY_KV.get(`repo:${parsed.alias_of}`);
+            const targetRaw = await safeKv.get(`repo:${parsed.alias_of}`);
             if (targetRaw) resolvedCfg = { ...defaultCfg, ...JSON.parse(targetRaw) };
           }
         }
@@ -1762,6 +2027,7 @@ async function handleAdminSync(request, env) {
     : Object.entries(body).map(([key, value]) => ({ key, value }));
 
   const routerState = getIsolateRouterState(env);
+  const safeKv = createSafeKV(env);
   let syncedCount = 0;
   let skippedCount = 0;
 
@@ -1774,17 +2040,14 @@ async function handleAdminSync(request, env) {
     const kvVal = typeof item.value === "string" ? item.value : JSON.stringify(item.value);
     const nextCanon = canonicalizeKvValue(kvVal);
 
-    let existingRaw = null;
-    try {
-      existingRaw = await env.REPO_REGISTRY_KV.get(kvKey);
-    } catch {}
+    const existingRaw = await safeKv.get(kvKey);
 
     if (existingRaw !== null && canonicalizeKvValue(existingRaw) === nextCanon) {
       skippedCount++;
       continue;
     }
 
-    await env.REPO_REGISTRY_KV.put(kvKey, kvVal);
+    await safeKv.put(kvKey, kvVal);
     syncedCount++;
 
     if (kvKey.startsWith("repo:")) {
@@ -1798,7 +2061,8 @@ async function handleAdminSync(request, env) {
     ok: true,
     synced_keys: syncedCount,
     skipped_unchanged_keys: skippedCount,
-    total_entries: syncedCount + skippedCount
+    total_entries: syncedCount + skippedCount,
+    safe_kv: safeKv.getStatus(),
   }, 200);
 }
 
@@ -1820,9 +2084,10 @@ async function handleTestRequest(url, env) {
 
   const status = {
     ok: true,
-    version: "2.3.0",
+    version: "2.4.0",
     org: ALLOWED_ORG,
     kv_connected: Boolean(env.REPO_REGISTRY_KV),
+    safe_kv: createSafeKV(env).getStatus(),
     ai_binding_connected: Boolean(env.AI),
     gemini_configured: Boolean(env.GEMINI_API_KEY),
     bots_configured: [
@@ -2203,21 +2468,20 @@ async function deliverXpAwardNotification(rawPayload, env, options = {}) {
     };
   }
 
+  const safeKv = createSafeKV(env);
   if (env && env.REPO_REGISTRY_KV) {
-    try {
-      const existing = await env.REPO_REGISTRY_KV.get(idempotencyKey);
-      if (existing) {
-        lockMap.set(idempotencyKey, nowMs + XP_AWARD_IDEMPOTENCY_TTL_SEC * 1000);
-        return {
-          ok: true,
-          status: 200,
-          deduplicated: true,
-          delivery_id: data.delivery_id,
-          repo_slug: data.repo_slug,
-          chat_id: targetChatId
-        };
-      }
-    } catch {}
+    const existing = await safeKv.get(idempotencyKey);
+    if (existing) {
+      lockMap.set(idempotencyKey, nowMs + XP_AWARD_IDEMPOTENCY_TTL_SEC * 1000);
+      return {
+        ok: true,
+        status: 200,
+        deduplicated: true,
+        delivery_id: data.delivery_id,
+        repo_slug: data.repo_slug,
+        chat_id: targetChatId
+      };
+    }
   }
 
   // Reserve in-memory lock before awaiting external Bale API calls to block same-ms races
@@ -2258,22 +2522,44 @@ async function deliverXpAwardNotification(rawPayload, env, options = {}) {
   }
 
   if (env && env.REPO_REGISTRY_KV) {
-    try {
-      await env.REPO_REGISTRY_KV.put(
-        idempotencyKey,
-        JSON.stringify({
-          delivery_id: data.delivery_id,
-          repo_slug: data.repo_slug,
-          task_uid: data.task_uid,
-          citizen_id: data.citizen_id,
-          chat_id: targetChatId,
-          honors_chat_id: honorsChatId,
-          sent_at: new Date().toISOString()
-        }),
-        { expirationTtl: XP_AWARD_IDEMPOTENCY_TTL_SEC }
-      );
-    } catch {}
+    await safeKv.put(
+      idempotencyKey,
+      JSON.stringify({
+        delivery_id: data.delivery_id,
+        repo_slug: data.repo_slug,
+        task_uid: data.task_uid,
+        citizen_id: data.citizen_id,
+        chat_id: targetChatId,
+        honors_chat_id: honorsChatId,
+        sent_at: new Date().toISOString()
+      }),
+      { expirationTtl: XP_AWARD_IDEMPOTENCY_TTL_SEC }
+    );
   }
+
+  // Dynamic group subscription fan-out (`xp_resumes`)
+  const xpDynamicEvent = {
+    event_category: "xp_resumes",
+    event_badge_fa: "🏆 تخصیص امتیاز XP و بروزرسانی رزومه",
+    repo: data.repo_slug,
+    repo_full_name: `${ALLOWED_ORG}/${data.repo_slug}`,
+    project_title_fa: repoConfig.project_title_fa || data.repo_slug,
+    number: null,
+    title: `${data.task_uid} — ${data.activity_title || "تحویل تأییدشده"}`,
+    title_fa_translation: "",
+    author: `${data.github_login} (${data.citizen_id || "Unclaimed"})`,
+    timestamp: formatJalaliDateTime(new Date()),
+    repo_link: data.resume_url || data.pr_url || `https://github.com/${ALLOWED_ORG}/${data.repo_slug}`,
+    labels: data.science_branch || "",
+    assignees_reviewers: data.github_login,
+    diff_stats: "",
+    xp_tier: `+${data.xp_awarded} XP | کل: ${data.total_xp} XP`,
+    description_excerpt: "",
+    delivery_id: data.delivery_id,
+  };
+  await dispatchToSubscribedGroups(xpDynamicEvent, env, sendWithThreeBotPool, {
+    alreadyNotifiedChatIds: [targetChatId, ...(honorsChatId ? [honorsChatId] : [])],
+  });
 
   return {
     ok: true,
@@ -2561,22 +2847,21 @@ async function deliverHistoricalSpecialistSummary(rawPayload, env, options = {})
     };
   }
 
+  const safeKv = createSafeKV(env);
   if (env && env.REPO_REGISTRY_KV) {
-    try {
-      const existing = await env.REPO_REGISTRY_KV.get(idempotencyKey);
-      if (existing) {
-        lockMap.set(idempotencyKey, nowMs + HIST_SUMMARY_IDEMPOTENCY_TTL_SEC * 1000);
-        return {
-          ok: true,
-          status: 200,
-          deduplicated: true,
-          idempotency_key: idempotencyKey,
-          repo_slug: data.repo_slug,
-          github_login: data.github_login,
-          chat_id: targetChatId,
-        };
-      }
-    } catch {}
+    const existing = await safeKv.get(idempotencyKey);
+    if (existing) {
+      lockMap.set(idempotencyKey, nowMs + HIST_SUMMARY_IDEMPOTENCY_TTL_SEC * 1000);
+      return {
+        ok: true,
+        status: 200,
+        deduplicated: true,
+        idempotency_key: idempotencyKey,
+        repo_slug: data.repo_slug,
+        github_login: data.github_login,
+        chat_id: targetChatId,
+      };
+    }
   }
 
   lockMap.set(idempotencyKey, nowMs + HIST_SUMMARY_IDEMPOTENCY_TTL_SEC * 1000);
@@ -2604,20 +2889,18 @@ async function deliverHistoricalSpecialistSummary(rawPayload, env, options = {})
 
   // Strictly 1 KV idempotency write: hist_summary_sent:<repo_slug>:<github_login>
   if (env && env.REPO_REGISTRY_KV) {
-    try {
-      await env.REPO_REGISTRY_KV.put(
-        idempotencyKey,
-        JSON.stringify({
-          idempotency_key: idempotencyKey,
-          repo_slug: data.repo_slug,
-          github_login: data.github_login,
-          citizen_id: data.citizen_id,
-          chat_id: targetChatId,
-          sent_at: new Date().toISOString(),
-        }),
-        { expirationTtl: HIST_SUMMARY_IDEMPOTENCY_TTL_SEC }
-      );
-    } catch {}
+    await safeKv.put(
+      idempotencyKey,
+      JSON.stringify({
+        idempotency_key: idempotencyKey,
+        repo_slug: data.repo_slug,
+        github_login: data.github_login,
+        citizen_id: data.citizen_id,
+        chat_id: targetChatId,
+        sent_at: new Date().toISOString(),
+      }),
+      { expirationTtl: HIST_SUMMARY_IDEMPOTENCY_TTL_SEC }
+    );
   }
 
   return {
@@ -2899,7 +3182,110 @@ export class BaleRouterRPC extends WorkerEntrypoint {
         deliveryId: deliveryKey,
       });
     }
+    await dispatchToSubscribedGroups(
+      {
+        event_category: "security_arbitration",
+        event_badge_fa: "⛔ وتوی شورای داوری حاکمیتی (VETO)",
+        repo: cleanRepo || "task-hub",
+        repo_full_name: `${ALLOWED_ORG}/${cleanRepo || "task-hub"}`,
+        project_title_fa: cfg.project_title_fa || cleanRepo,
+        number: payload.pr_number || null,
+        title: cleanSnippet(payload.pr_title || `PR #${payload.pr_number || ""}`, 220),
+        title_fa_translation: "",
+        author: payload.pr_author || "contributor",
+        timestamp: timeFa,
+        repo_link: payload.pr_url || `https://github.com/WORLD-OF-METARANG/${cleanRepo}`,
+        labels: "arbitration:veto",
+        assignees_reviewers: (payload.veto_arbiters || []).join("، "),
+        diff_stats: "",
+        xp_tier: "",
+        description_excerpt: (payload.reasons || []).slice(0, 2).join(" | "),
+        delivery_id: deliveryKey,
+      },
+      this.env,
+      sendWithThreeBotPool,
+      { alreadyNotifiedChatIds: [chatId, ...(verdict === "VETO" ? [CENTRAL_CHANNELS.MAIN_PRS] : [])] }
+    );
     return { ok: true, verdict, repo: cleanRepo, chat_id: chatId };
+  }
+
+  async notifyMediaPackage(payload = {}) {
+    const discNum = Number(payload.discussion_number || payload.discussionNumber || 0) || "";
+    const targetRepo = String(payload.target_repo || payload.targetRepo || "metarang-media").replace(/^WORLD-OF-METARANG\//i, "").trim();
+    const catSlug = String(payload.category_slug || payload.categorySlug || "news").trim();
+    const canonicalId = String(payload.canonical_id || payload.canonicalId || `DISC-${discNum}`).trim();
+    const sheetRow = Number(payload.sheet_row || payload.sheetRow || 0);
+    const title = cleanSnippet(payload.title || payload.title_fa || payload.title_en || canonicalId, 240);
+    const orgDiscUrl = payload.discussion_url || (discNum ? `https://github.com/orgs/WORLD-OF-METARANG/discussions/${discNum}` : `https://github.com/${ALLOWED_ORG}/metarang-media/discussions`);
+    const timeFa = formatJalaliDateTime(new Date());
+
+    const safeKv = createSafeKV(this.env);
+    const dedupKey = discNum ? `media_brief_created:${discNum}` : `media_brief_rpc:${canonicalId}`;
+    if (this.env && this.env.REPO_REGISTRY_KV && !payload.force_retry) {
+      const existing = await safeKv.get(dedupKey);
+      if (existing === "1") {
+        return { ok: true, deduplicated: true, discussion_number: discNum || null, canonical_id: canonicalId };
+      }
+    }
+
+    const mediaCfg = await resolveRepoConfig("metarang-media", this.env);
+    const mediaChatId = mediaCfg.team_chat_id || "4320166284";
+    const lines = [
+      `📣🎬 بسته خبری آماده بازنشر در رسانه‌ها | دیسکاشن #${discNum || "NEW"}`,
+      `━━━━━━━━━━━━━━━━━━━━`,
+      `📂 دسته‌بندی: ${catSlug} | 📦 مخزن: WORLD-OF-METARANG/${targetRepo}`,
+      `📌 عنوان: ${title}`,
+      ...(sheetRow > 1 ? [`📍 سطر شیت مرکزی (Discussions_Queue): سطر ${sheetRow} (کد ${canonicalId})`] : [`🆔 کد رهگیری: ${canonicalId}`]),
+      ...(payload.summary_fa_excerpt ? [`📝 چکیده:`, cleanSnippet(payload.summary_fa_excerpt, 360)] : []),
+      `🕒 زمان مخابره: ${timeFa}`,
+      `🔗 لینک دیسکاشن رسمی سازمان: ${orgDiscUrl}`,
+    ];
+    const sendRes = await sendWithThreeBotPool(mediaChatId, lines.join("\n"), this.env, {
+      repoName: "metarang-media",
+      eventType: "discussion",
+      deliveryId: `rpc-media-${canonicalId}`,
+      discNumber: discNum || null,
+    });
+    if (!sendRes || !sendRes.ok) {
+      return {
+        ok: false,
+        error: "BALE_MEDIA_DELIVERY_FAILED",
+        chat_id: mediaChatId,
+        discussion_number: discNum || null,
+        canonical_id: canonicalId,
+      };
+    }
+
+    if (this.env && this.env.REPO_REGISTRY_KV) {
+      await safeKv.put(dedupKey, "1", { expirationTtl: 604800 });
+    }
+
+    await dispatchToSubscribedGroups(
+      {
+        event_category: "media_packages",
+        event_badge_fa: "📣 بسته خبری و رسانه",
+        repo: targetRepo,
+        repo_full_name: `${ALLOWED_ORG}/${targetRepo}`,
+        project_title_fa: mediaCfg.project_title_fa || targetRepo,
+        number: discNum || null,
+        title,
+        title_fa_translation: "",
+        author: payload.specialist_github || "metarang-media",
+        timestamp: timeFa,
+        repo_link: orgDiscUrl,
+        labels: catSlug,
+        assignees_reviewers: "",
+        diff_stats: "",
+        xp_tier: payload.final_xp ? `+${payload.final_xp} XP` : "",
+        description_excerpt: payload.summary_fa_excerpt || "",
+        delivery_id: `rpc-media-${canonicalId}`,
+      },
+      this.env,
+      sendWithThreeBotPool,
+      { alreadyNotifiedChatIds: [mediaChatId] }
+    );
+
+    return { ok: true, deduplicated: false, chat_id: mediaChatId, discussion_number: discNum || null, canonical_id: canonicalId };
   }
 }
 
@@ -2995,6 +3381,31 @@ export {
   extractVetoArbitersFromBody,
   resolveDeveloperTier,
   buildProgressBar,
+  createSafeKV,
+  isKvQuotaError,
+  computeNextUtcMidnightMs,
+  resetSafeKvGlobalState,
+  SAFE_KV_MAX_KEYS,
+  handleBaleBotWebhook,
+  dispatchToSubscribedGroups,
+  renderSubscriptionCard,
+  matchSubscriptionForEvent,
+  evaluateGroupRateLimit,
+  flushPendingGroupDigest,
+  buildConfigMenuMessage,
+  buildSampleEventForConfig,
+  loadGroupSubscription,
+  saveGroupSubscription,
+  loadGroupSubsIndex,
+  getAllActiveGroupSubscriptions,
+  verifyBaleGroupAdmin,
+  createDefaultGroupSubscription,
+  resetDynamicUiGlobalState,
+  PRESET_TEMPLATES,
+  CUSTOM_FIELD_CATALOG,
+  EVENT_TYPE_CATALOG,
+  SCIENCE_BRANCH_CATALOG,
+  MAX_SUBSCRIPTIONS_PER_GROUP,
   KV_SEED_FALLBACK,
   CENTRAL_CHANNELS
 };

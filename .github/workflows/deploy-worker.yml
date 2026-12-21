@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "worker.js"
+      - "src/**"
       - "wrangler.toml"
       - "kv-seed.json"
       - "package*.json"

@@ -1203,4 +1203,437 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("absorbs Cloudflare KV 429 quota exhaustion via SafeKV, trips UTC-midnight breaker, makes 0 subsequent KV calls & still delivers Bale cards", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    try {
+      let kvGetCalls = 0;
+      let kvPutCalls = 0;
+      const quotaFailingKv = {
+        async get(_key) {
+          kvGetCalls += 1;
+          return null;
+        },
+        async put(_key, _val) {
+          kvPutCalls += 1;
+          const err = new Error("KV put() limit exceeded for the day (HTTP 429)");
+          err.status = 429;
+          throw err;
+        },
+        async delete(_key) {
+          const err = new Error("KV delete() quota exceeded (429)");
+          err.status = 429;
+          throw err;
+        },
+      };
+
+      const env = {
+        REPO_REGISTRY_KV: quotaFailingKv,
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "4812582801",
+      };
+
+      // 1. Trigger a discussion webhook (writes KV dedup + KV receipt -> KV.put throws 429!)
+      const waitTasks1 = [];
+      const req1 = await signGitHubRequest(workerMod, "https://router.metarang.com/", "discussion", "safekv-disc-1", {
+        action: "created",
+        repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri", type: "User" },
+        discussion: {
+          number: 501,
+          title: "SafeKV 429 Resilience Verification",
+          body: "<!-- METARANG-CANONICAL-DISC-ID: TASK:MR-SAFEKV-TEST -->\n<!-- METARANG-SHEET-ROW: 150 -->\nWORLD-OF-METARANG/github-bale-router",
+          html_url: "https://github.com/WORLD-OF-METARANG/metarang-media/discussions/501",
+          category: { slug: "news", name: "News" },
+        },
+      });
+      const res1 = await workerMod.default.fetch(req1, env, { waitUntil(p) { waitTasks1.push(p); } });
+      assert.equal(res1.status, 200);
+      await Promise.all(waitTasks1);
+
+      // Bale message MUST still have been delivered cleanly despite KV 429!
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0].body.text.includes("دیسکاشن #501"));
+
+      // Circuit breaker MUST be open until next 00:00:00 UTC!
+      const safeKv = workerMod.createSafeKV(env);
+      assert.equal(safeKv.isCircuitOpen(), true);
+      assert.ok(safeKv.quotaExhaustedUntilUtcMidnight > Date.now());
+      const resetIso = new Date(safeKv.quotaExhaustedUntilUtcMidnight).toISOString();
+      assert.ok(resetIso.endsWith("T00:00:00.000Z"), `Expected UTC midnight reset, got ${resetIso}`);
+
+      // 2. Subsequent operations make ZERO failing KV calls and deduplicate cleanly via in-memory LRU!
+      const putsBefore = kvPutCalls;
+      const getsBefore = kvGetCalls;
+      assert.equal(await safeKv.get("media_brief_created:501"), "1");
+      await safeKv.put("group_sub:99001", JSON.stringify({ chat_id: "99001" }));
+      assert.equal(await safeKv.get("group_sub:99001"), JSON.stringify({ chat_id: "99001" }));
+      assert.equal(kvPutCalls, putsBefore, "Expected 0 raw KV.put calls while circuit breaker is open");
+      assert.equal(kvGetCalls, getsBefore, "Expected 0 raw KV.get calls while circuit breaker is open");
+
+      // 3. Verify bounded LRU cap evicts oldest keys cleanly
+      const boundedKv = workerMod.createSafeKV({ REPO_REGISTRY_KV: null }, { maxKeys: 3, useGlobalMem: true });
+      workerMod.resetSafeKvGlobalState();
+      await boundedKv.put("k1", "v1");
+      await boundedKv.put("k2", "v2");
+      await boundedKv.put("k3", "v3");
+      await boundedKv.put("k4", "v4");
+      assert.equal(globalThis.__METARANG_SAFE_KV_MEM.size, 3);
+      assert.equal(await boundedKv.get("k1"), null);
+      assert.equal(await boundedKv.get("k4"), "v4");
+      workerMod.resetSafeKvGlobalState();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("enforces admin vs non-admin access control on /bale/webhook/:botRole for /config & callback_query and persists KV strictly on Save click", async () => {
+    const baleApiCalls = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const body = JSON.parse(init.body);
+      baleApiCalls.push({ url: u, body });
+      if (u.endsWith("/getChatMember")) {
+        const isAdmin = String(body.user_id) === "777001";
+        return new Response(
+          JSON.stringify({ ok: true, result: { status: isAdmin ? "administrator" : "member" } }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 901 } }), { status: 200 });
+    };
+
+    try {
+      let kvPuts = 0;
+      const baseKv = createMemoryKV({});
+      const trackedKv = {
+        store: baseKv.store,
+        async get(k) { return baseKv.get(k); },
+        async put(k, v) { kvPuts += 1; return baseKv.put(k, v); },
+      };
+
+      const env = {
+        REPO_REGISTRY_KV: trackedKv,
+        BALE_WEBHOOK_SECRET: "unit-test-bale-secret",
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+      };
+
+      // 1. Fail-closed webhook secret verification
+      const unauthReq = new Request("https://router.metarang.com/bale/webhook/gov", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Bale-Secret-Token": "wrong-secret" },
+        body: JSON.stringify({ message: { chat: { id: 88001, type: "group" }, from: { id: 777001 }, text: "/config" } }),
+      });
+      const unauthRes = await workerMod.default.fetch(unauthReq, env, { waitUntil() {} });
+      assert.equal(unauthRes.status, 401);
+
+      // 2. Non-admin `/config` is silently ignored (0 sendMessage, 0 KV writes)
+      baleApiCalls.length = 0;
+      const nonAdminMsgReq = new Request("https://router.metarang.com/bale/webhook/gov", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Bale-Secret-Token": "unit-test-bale-secret" },
+        body: JSON.stringify({
+          message: { chat: { id: 88001, type: "group" }, from: { id: 555002 }, text: "/config" },
+        }),
+      });
+      const nonAdminMsgRes = await workerMod.default.fetch(nonAdminMsgReq, env, { waitUntil() {} });
+      assert.equal(nonAdminMsgRes.status, 200);
+      const nonAdminMsgJson = await nonAdminMsgRes.json();
+      assert.equal(nonAdminMsgJson.authorized, false);
+      assert.equal(baleApiCalls.filter((c) => c.url.endsWith("/sendMessage")).length, 0);
+      assert.equal(kvPuts, 0);
+
+      // 3. Non-admin `callback_query` gets ephemeral alert & 0 state mutations
+      baleApiCalls.length = 0;
+      const nonAdminCbReq = new Request("https://router.metarang.com/bale/webhook/ci", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Bale-Secret-Token": "unit-test-bale-secret" },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cb-non-admin-1",
+            from: { id: 555002 },
+            message: { message_id: 901, chat: { id: 88001, type: "group" } },
+            data: "cfg:save",
+          },
+        }),
+      });
+      const nonAdminCbRes = await workerMod.default.fetch(nonAdminCbReq, env, { waitUntil() {} });
+      assert.equal(nonAdminCbRes.status, 200);
+      const nonAdminCbJson = await nonAdminCbRes.json();
+      assert.equal(nonAdminCbJson.authorized, false);
+      const alertCall = baleApiCalls.find((c) => c.url.endsWith("/answerCallbackQuery"));
+      assert.ok(alertCall && alertCall.body.show_alert === true);
+      assert.equal(kvPuts, 0);
+
+      // 4. Authorized group admin opens `/config`, toggles template & preview -> 0 KV writes until Save click!
+      baleApiCalls.length = 0;
+      const adminCmdReq = new Request("https://router.metarang.com/bale/webhook/sec", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Bale-Secret-Token": "unit-test-bale-secret" },
+        body: JSON.stringify({
+          message: { chat: { id: 88001, type: "group" }, from: { id: 777001 }, text: "/config" },
+        }),
+      });
+      const adminCmdRes = await workerMod.default.fetch(adminCmdReq, env, { waitUntil() {} });
+      assert.equal(adminCmdRes.status, 200);
+      const menuSend = baleApiCalls.find((c) => c.url.endsWith("/sendMessage"));
+      assert.ok(menuSend);
+      assert.equal(menuSend.body.parse_mode, undefined);
+      assert.ok(Array.isArray(menuSend.body.reply_markup?.inline_keyboard));
+      assert.equal(kvPuts, 0);
+
+      // Admin clicks T4_MINIMAL_EXEC and Preview -> still 0 KV writes
+      for (const cbData of ["cfg:tp:T4_MINIMAL_EXEC", "cfg:preview"]) {
+        const cbReq = new Request("https://router.metarang.com/bale/webhook/sec", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Bale-Secret-Token": "unit-test-bale-secret" },
+          body: JSON.stringify({
+            callback_query: {
+              id: `cb-${cbData}`,
+              from: { id: 777001 },
+              message: { message_id: 901, chat: { id: 88001, type: "group" } },
+              data: cbData,
+            },
+          }),
+        });
+        const cbRes = await workerMod.default.fetch(cbReq, env, { waitUntil() {} });
+        assert.equal(cbRes.status, 200);
+      }
+      assert.equal(kvPuts, 0, "Expected 0 KV writes before admin clicks Save");
+
+      // 5. Admin clicks Save (`cfg:save`) -> persists `group_sub:88001` & `group_subs_index`
+      const saveReq = new Request("https://router.metarang.com/bale/webhook/sec", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Bale-Secret-Token": "unit-test-bale-secret" },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cb-save",
+            from: { id: 777001 },
+            message: { message_id: 901, chat: { id: 88001, type: "group" } },
+            data: "cfg:save",
+          },
+        }),
+      });
+      const saveRes = await workerMod.default.fetch(saveReq, env, { waitUntil() {} });
+      assert.equal(saveRes.status, 200);
+      const saveJson = await saveRes.json();
+      assert.equal(saveJson.saved, true);
+      assert.equal(kvPuts, 2); // group_sub:88001 + group_subs_index
+      const persisted = JSON.parse(baseKv.store.get("group_sub:88001"));
+      assert.equal(persisted.template, "T4_MINIMAL_EXEC");
+      assert.equal(persisted.bot_role, "sec");
+      assert.deepEqual(JSON.parse(baseKv.store.get("group_subs_index")), ["88001"]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("filters dynamic groups by Scope + Event and renders 4 Preset Templates and ultra-minimal custom Bug-Issue cards [title, repo_link, timestamp]", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    try {
+      const kv = createMemoryKV({});
+      const env = {
+        REPO_REGISTRY_KV: kv,
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "4812582801",
+      };
+
+      // Group A (991001): ONLY `web-nextjs` PRs with T2_DEV_PR_FOCUS
+      await workerMod.saveGroupSubscription(
+        {
+          chat_id: "991001",
+          bot_role: "ci",
+          scope: { mode: "specific_repo", repos: ["web-nextjs"], science_branches: [] },
+          events: { prs: true, bug_issues: false, all_issues: false, ci_failures: false, security_arbitration: false, xp_resumes: false, media_packages: false },
+          template: "T2_DEV_PR_FOCUS",
+          custom_fields_enabled: false,
+        },
+        env
+      );
+
+      // Group B (991002): ONLY Bug Issues across all repos with custom fields [title, repo_link, timestamp]
+      await workerMod.saveGroupSubscription(
+        {
+          chat_id: "991002",
+          bot_role: "gov",
+          scope: { mode: "all_repos", repos: [], science_branches: [] },
+          events: { prs: false, bug_issues: true, all_issues: false, ci_failures: false, security_arbitration: false, xp_resumes: false, media_packages: false },
+          template: "T3_BUG_SECURITY_TRIAGE",
+          custom_fields_enabled: true,
+          custom_fields: ["title", "repo_link", "timestamp"],
+        },
+        env
+      );
+
+      // 1. PR on `web-nextjs` -> Group A receives it, Group B does NOT
+      const wt1 = [];
+      const prReq = await signGitHubRequest(workerMod, "https://router.metarang.com/", "pull_request", "dyn-pr-web-1", {
+        action: "opened",
+        repository: { name: "web-nextjs", full_name: "WORLD-OF-METARANG/web-nextjs", html_url: "https://github.com/WORLD-OF-METARANG/web-nextjs", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri", type: "User" },
+        pull_request: {
+          number: 301,
+          title: "feat(header): dark RTL navigation polish",
+          html_url: "https://github.com/WORLD-OF-METARANG/web-nextjs/pull/301",
+          user: { login: "hosseinqadiri" },
+          head: { ref: "feat/header" },
+          base: { ref: "staging" },
+          additions: 45,
+          deletions: 12,
+          changed_files: 3,
+          labels: [{ name: "domain:nextjs" }],
+          requested_reviewers: [],
+        },
+      });
+      await workerMod.default.fetch(prReq, env, { waitUntil(p) { wt1.push(p); } });
+      await Promise.all(wt1);
+
+      const groupAMsgs = sent.filter((s) => String(s.body.chat_id) === "991001");
+      const groupBMsgs = sent.filter((s) => String(s.body.chat_id) === "991002");
+      assert.equal(groupAMsgs.length, 1);
+      assert.equal(groupBMsgs.length, 0);
+      assert.ok(groupAMsgs[0].body.text.includes("feat(header): dark RTL navigation polish"));
+      assert.ok(groupAMsgs[0].body.text.includes("+45 اضافه / -12 حذف"));
+
+      // 2. PR on `sso-core` -> neither Group A nor Group B receives it
+      sent.length = 0;
+      const wt2 = [];
+      const prSsoReq = await signGitHubRequest(workerMod, "https://router.metarang.com/", "pull_request", "dyn-pr-sso-1", {
+        action: "opened",
+        repository: { name: "sso-core", full_name: "WORLD-OF-METARANG/sso-core", html_url: "https://github.com/WORLD-OF-METARANG/sso-core", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri", type: "User" },
+        pull_request: {
+          number: 88,
+          title: "fix(jwt): rotate key",
+          html_url: "https://github.com/WORLD-OF-METARANG/sso-core/pull/88",
+          user: { login: "hosseinqadiri" },
+          head: { ref: "fix/jwt" },
+          base: { ref: "staging" },
+        },
+      });
+      await workerMod.default.fetch(prSsoReq, env, { waitUntil(p) { wt2.push(p); } });
+      await Promise.all(wt2);
+      assert.equal(sent.filter((s) => ["991001", "991002"].includes(String(s.body.chat_id))).length, 0);
+
+      // 3. Bug Issue on `web-nextjs` -> Group B receives ultra-clean card with ONLY [title, repo_link, timestamp], Group A does NOT
+      sent.length = 0;
+      const wt3 = [];
+      const bugReq = await signGitHubRequest(workerMod, "https://router.metarang.com/", "issues", "dyn-bug-web-1", {
+        action: "opened",
+        repository: { name: "web-nextjs", full_name: "WORLD-OF-METARANG/web-nextjs", html_url: "https://github.com/WORLD-OF-METARANG/web-nextjs", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "dev_reporter", type: "User" },
+        issue: {
+          number: 142,
+          title: "Fix Hydration mismatch on Dark RTL header",
+          body: "Detailed stack trace that MUST be hidden when description_excerpt is off.",
+          html_url: "https://github.com/WORLD-OF-METARANG/web-nextjs/issues/142",
+          user: { login: "dev_reporter" },
+          labels: [{ name: "kind:bug" }, { name: "priority:high" }],
+          assignees: [{ login: "hosseinqadiri" }],
+        },
+      });
+      await workerMod.default.fetch(bugReq, env, { waitUntil(p) { wt3.push(p); } });
+      await Promise.all(wt3);
+
+      const bugToGroupA = sent.filter((s) => String(s.body.chat_id) === "991001");
+      const bugToGroupB = sent.filter((s) => String(s.body.chat_id) === "991002");
+      assert.equal(bugToGroupA.length, 0);
+      assert.equal(bugToGroupB.length, 1);
+      const customCard = bugToGroupB[0].body.text;
+      assert.ok(customCard.includes("📌 عنوان: Fix Hydration mismatch on Dark RTL header"));
+      assert.ok(customCard.includes("🕒 ساعت:"));
+      assert.ok(customCard.includes("🔗 لینک: https://github.com/WORLD-OF-METARANG/web-nextjs/issues/142"));
+      assert.ok(!customCard.includes("dev_reporter"), "author field must be hidden");
+      assert.ok(!customCard.includes("priority:high"), "labels field must be hidden");
+      assert.ok(!customCard.includes("Detailed stack trace"), "description_excerpt field must be hidden");
+
+      // 4. Verify all 4 preset templates render cleanly (and T4_MINIMAL_EXEC is strictly 3 lines)
+      const sampleEv = workerMod.buildSampleEventForConfig(workerMod.createDefaultGroupSubscription("991001"));
+      for (const tplId of ["T1_FULL_GOV", "T2_DEV_PR_FOCUS", "T3_BUG_SECURITY_TRIAGE", "T4_MINIMAL_EXEC"]) {
+        const rendered = workerMod.renderSubscriptionCard(sampleEv, { template: tplId, custom_fields_enabled: false });
+        assert.ok(rendered.length > 30);
+        if (tplId === "T4_MINIMAL_EXEC") {
+          assert.equal(rendered.split("\n").length, 3, "T4_MINIMAL_EXEC must be strictly 3 lines");
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("enforces per-group anti-flood token-bucket rate limiter and coalesces excess rapid events into a compact digest card", () => {
+    const kv = createMemoryKV({});
+    const env = { REPO_REGISTRY_KV: kv, BALE_BOT_TOKEN_1: "test-token-1" };
+    const rateCfg = { max_burst: 3, max_per_minute: 5, digest_flush_threshold: 3 };
+    const baseTime = 1_766_300_000_000;
+
+    // Events 1..3 within same second -> send_now (consumes burst tokens 3 -> 0)
+    for (let i = 1; i <= 3; i++) {
+      const r = workerMod.evaluateGroupRateLimit(
+        "998877",
+        { repo: "web-nextjs", number: i, event_badge_fa: "🐛 باگ", title: `Rapid Bug #${i}`, repo_link: `https://github.com/WORLD-OF-METARANG/web-nextjs/issues/${i}` },
+        env,
+        rateCfg,
+        baseTime + i * 10
+      );
+      assert.equal(r.action, "send_now");
+    }
+
+    // Events 4 & 5 -> coalesced in digest queue (no flood!)
+    const r4 = workerMod.evaluateGroupRateLimit(
+      "998877",
+      { repo: "web-nextjs", number: 4, event_badge_fa: "🐛 باگ", title: "Rapid Bug #4", repo_link: "https://github.com/WORLD-OF-METARANG/web-nextjs/issues/4" },
+      env,
+      rateCfg,
+      baseTime + 40
+    );
+    assert.equal(r4.action, "coalesced");
+    assert.equal(r4.pending_digest_count, 1);
+
+    const r5 = workerMod.evaluateGroupRateLimit(
+      "998877",
+      { repo: "web-nextjs", number: 5, event_badge_fa: "🐛 باگ", title: "Rapid Bug #5", repo_link: "https://github.com/WORLD-OF-METARANG/web-nextjs/issues/5" },
+      env,
+      rateCfg,
+      baseTime + 50
+    );
+    assert.equal(r5.action, "coalesced");
+    assert.equal(r5.pending_digest_count, 2);
+
+    // Event 6 hits digest_flush_threshold=3 -> emits 1 compact digest summarizing all 3 coalesced events
+    const r6 = workerMod.evaluateGroupRateLimit(
+      "998877",
+      { repo: "web-nextjs", number: 6, event_badge_fa: "🐛 باگ", title: "Rapid Bug #6", repo_link: "https://github.com/WORLD-OF-METARANG/web-nextjs/issues/6" },
+      env,
+      rateCfg,
+      baseTime + 60
+    );
+    assert.equal(r6.action, "send_digest");
+    assert.equal(r6.coalesced_count, 3);
+    assert.ok(r6.digest_text.includes("خلاصه تجمیعی اعلان‌ها"));
+    assert.ok(r6.digest_text.includes("Rapid Bug #4"));
+    assert.ok(r6.digest_text.includes("Rapid Bug #6"));
+  });
 });
+
