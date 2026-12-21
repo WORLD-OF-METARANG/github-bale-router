@@ -1260,21 +1260,25 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       assert.equal(res1.status, 200);
       await Promise.all(waitTasks1);
 
-      // Bale message MUST still have been delivered cleanly despite KV 429!
+      // Bale message MUST have been delivered cleanly with 0 KV.put calls on discussion webhook!
       assert.equal(sent.length, 1);
       assert.ok(sent[0].body.text.includes("دیسکاشن #501"));
+      assert.equal(kvPutCalls, 0, "Discussion webhook must execute 0 KV.put writes");
 
-      // Circuit breaker MUST be open until next 00:00:00 UTC!
+      // Trigger a /config KV write against the quota-exhausted namespace -> SafeKV must absorb 429 and trip UTC-midnight breaker!
       const safeKv = workerMod.createSafeKV(env);
+      const putRes = await safeKv.put("group_sub:501", JSON.stringify({ chat_id: "501" }));
+      assert.equal(putRes.ok, true);
+      assert.equal(putRes.fallback, true);
       assert.equal(safeKv.isCircuitOpen(), true);
       assert.ok(safeKv.quotaExhaustedUntilUtcMidnight > Date.now());
       const resetIso = new Date(safeKv.quotaExhaustedUntilUtcMidnight).toISOString();
       assert.ok(resetIso.endsWith("T00:00:00.000Z"), `Expected UTC midnight reset, got ${resetIso}`);
 
-      // 2. Subsequent operations make ZERO failing KV calls and deduplicate cleanly via in-memory LRU!
+      // 2. Subsequent operations make ZERO failing KV calls and read/write cleanly via in-memory LRU!
       const putsBefore = kvPutCalls;
       const getsBefore = kvGetCalls;
-      assert.equal(await safeKv.get("media_brief_created:501"), "1");
+      assert.equal(await safeKv.get("group_sub:501"), JSON.stringify({ chat_id: "501" }));
       await safeKv.put("group_sub:99001", JSON.stringify({ chat_id: "99001" }));
       assert.equal(await safeKv.get("group_sub:99001"), JSON.stringify({ chat_id: "99001" }));
       assert.equal(kvPutCalls, putsBefore, "Expected 0 raw KV.put calls while circuit breaker is open");
@@ -1699,10 +1703,9 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       assert.ok(!deliveredText.includes("task-hub123"), "Must NEVER collapse task-hub#123 into task-hub123");
       assert.ok(deliveredText.includes("task-hub (Issue-122)"), "Issue task-hub#122 must render cleanly as task-hub (Issue-122)");
 
-      // Verify both shared canonical locks are persisted in SafeKV
-      const safeKv = workerMod.createSafeKV(env);
-      assert.equal(await safeKv.get("media_pkg_sent:144:COMPLETED"), "1");
-      assert.equal(await safeKv.get(`media_canonical_sent:${canonicalId}:COMPLETED`), "1");
+      // Verify both shared canonical locks are persisted in ephemeral edge cache (0 KV.put writes)
+      assert.equal(await workerMod.ephemeralCacheGet("media_pkg_sent:144:COMPLETED", env), "1");
+      assert.equal(await workerMod.ephemeralCacheGet(`media_canonical_sent:${canonicalId}:COMPLETED`, env), "1");
 
       // 2. Simulate 500ms-later GitHub `discussion.created` webhook for Discussion #144 -> MUST deduplicate (0 extra sends)
       await new Promise((resolve) => setTimeout(resolve, 25));
@@ -1838,6 +1841,193 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("MR-PATH1-STEP1: performs strictly 0 KV.put writes across issue, PR, release, discussion webhooks and media broadcasts while deduplicating via Cache API", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/sendMessage")) {
+        sent.push({ url: u, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 9500 + sent.length } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    };
+
+    const kvPutCalls = [];
+    const baseKv = createMemoryKV(seed);
+    const instrumentedKv = {
+      get: (k) => baseKv.get(k),
+      put: async (k, v, opts) => {
+        kvPutCalls.push({ key: k, opts });
+        return baseKv.put(k, v, opts);
+      },
+      delete: (k) => baseKv.delete(k),
+    };
+
+    const edgeCacheStore = new Map();
+    const mockEdgeCache = {
+      async match(req) {
+        const hit = edgeCacheStore.get(req.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req, res) {
+        edgeCacheStore.set(req.url, res.clone());
+      },
+      async delete(req) {
+        return edgeCacheStore.delete(req.url);
+      },
+    };
+
+    try {
+      const env = {
+        REPO_REGISTRY_KV: instrumentedKv,
+        EDGE_CACHE: mockEdgeCache,
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+        XP_AWARD_HMAC_SECRET: TEST_GH_SECRET,
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "4812582801",
+      };
+
+      const dispatchWebhook = async (event, deliveryId, payload) => {
+        const tasks = [];
+        const req = await signGitHubRequest(workerMod, "https://router.metarang.com/", event, deliveryId, payload);
+        const res = await workerMod.default.fetch(req, env, { waitUntil(p) { tasks.push(p); } });
+        assert.equal(res.status, 200);
+        await Promise.all(tasks);
+      };
+
+      await dispatchWebhook("issues", "zero-kv-issue-1", {
+        action: "opened",
+        repository: { name: "task-hub", full_name: "WORLD-OF-METARANG/task-hub", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri" },
+        issue: { number: 145, title: "[MR-PATH1-STEP1] KV Shield", html_url: "https://github.com/WORLD-OF-METARANG/task-hub/issues/145" },
+      });
+
+      await dispatchWebhook("pull_request", "zero-kv-pr-1", {
+        action: "opened",
+        repository: { name: "github-bale-router", full_name: "WORLD-OF-METARANG/github-bale-router", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri" },
+        pull_request: {
+          number: 99,
+          title: "feat(kv-shield): zero routine KV writes",
+          html_url: "https://github.com/WORLD-OF-METARANG/github-bale-router/pull/99",
+          head: { ref: "feat/kv-shield" },
+          base: { ref: "main" },
+          user: { login: "hosseinqadiri" },
+        },
+      });
+
+      await dispatchWebhook("release", "zero-kv-rel-1", {
+        action: "published",
+        repository: { name: "ci-actions", full_name: "WORLD-OF-METARANG/ci-actions", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri" },
+        release: { tag_name: "v2.5.0", name: "v2.5.0", html_url: "https://github.com/WORLD-OF-METARANG/ci-actions/releases/tag/v2.5.0" },
+      });
+
+      const rpc = new workerMod.BaleRouterRPC({}, env);
+      const mediaRes1 = await rpc.notifyMediaPackage({
+        discussion_number: 204,
+        canonical_id: "TASK:MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS",
+        sheet_row: 177,
+        category_slug: "task-deliveries",
+        target_repo: "task-hub",
+        lifecycle_stage: "COMPLETED",
+        title: "[COMPLETED] MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS: feat(ledger): recover full origin/main ancestry (MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS)",
+      });
+      assert.equal(mediaRes1.ok, true);
+      assert.equal(mediaRes1.sent, 1);
+
+      // Simulate a second cold isolate sharing only EDGE_CACHE (caches.default)
+      const secondIsolateEnv = {
+        ...env,
+        REPO_REGISTRY_KV: {
+          get: (k) => baseKv.get(k),
+          put: async (k, v, opts) => {
+            kvPutCalls.push({ key: k, opts });
+            return baseKv.put(k, v, opts);
+          },
+          delete: (k) => baseKv.delete(k),
+        },
+      };
+      const rpcIsolate2 = new workerMod.BaleRouterRPC({}, secondIsolateEnv);
+      const mediaRes2 = await rpcIsolate2.notifyMediaPackage({
+        discussion_number: 204,
+        canonical_id: "TASK:MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS",
+        sheet_row: 177,
+        category_slug: "task-deliveries",
+        target_repo: "task-hub",
+        lifecycle_stage: "COMPLETED",
+      });
+      assert.equal(mediaRes2.ok, true);
+      assert.equal(mediaRes2.deduplicated, true, "Second isolate MUST deduplicate via Cloudflare Cache API (caches.default)");
+      assert.equal(mediaRes2.sent, 0);
+
+      assert.equal(
+        kvPutCalls.length,
+        0,
+        `Expected 0 KV.put calls across issue/PR/release/discussion/media events, got ${kvPutCalls.length}: ${JSON.stringify(kvPutCalls)}`
+      );
+      assert.ok(edgeCacheStore.size > 0, "Ephemeral dedup/receipt keys must be written to Cache API instead of KV");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("MR-PATH1-STEP1: fixes all 4 Discussion #204 media broadcast card formatting defects (title echo & EN/FA budget, Persian excerpt guillemets, localized category, Asia/Tehran IRST timestamp)", () => {
+    const disc204Body = [
+      "<!-- METARANG-CANONICAL-DISC-ID: TASK:MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS -->",
+      "<!-- METARANG-SHEET-ROW: 177 -->",
+      "# 🌐 feat(ledger): recover full origin/main ancestry, GitFlow feature->dev->main PRs & umbrella deduplication across 41 repos (MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS)",
+      "## 🇮🇷 [تکمیل‌شده] [MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS] بازیابی کامل تاریخچه main، attribution جریان GitFlow و حذف تکرار PRهای جامع در ۴۱ مخزن (MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS)",
+      "",
+      "### ۱. دامنه تسک، مخزن هدف و جایگاه معماری در اکوسیستم ۴۱ مخزنی",
+      "",
+      "تسک `MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS` روی مخزن `WORLD-OF-METARANG/task-hub` متمرکز است. عنوان و مأموریت اجرایی: «feat(ledger): recover full origin/main ancestry, GitFlow feature->dev->main PRs & umbrella deduplication across 41 repos (MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS)». پشته فنی این مخزن مبتنی بر governance-hub runtime stack بوده و هماهنگی میان‌مخزنی آن با task-hub و ci-actions با پوشش تست کامل، شفافیت دفترکل شایسته‌سالاری و گزارش‌های تحویل دوزبانه انجام می‌شود.",
+    ].join("\n");
+
+    const card = workerMod.buildRichMediaSyndicationCard({
+      discussion_number: 204,
+      canonical_id: "TASK:MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS",
+      sheet_row: 177,
+      category_slug: "task-deliveries",
+      category_name: "task-deliveries",
+      target_repo: "task-hub",
+      title: "[COMPLETED] MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS: feat(ledger): recover full origin/main ancestry, GitFlow feature->dev->main PRs & umbrella deduplication across 41 repos (MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS) | [تکمیل‌شده] [MR-ST",
+      body: disc204Body,
+      citizen_id: "HM-2000001",
+      final_xp: 310,
+      sla_status: "ON_TIME",
+      total_prose_words: 933,
+    });
+
+    assert.ok(!card.discTitle.includes("(MR-STAGE3-FULL-MAIN-ANCESTRY-CONTRIBUTORS)"), "Duplicate parenthetical (TASK-UID) echo must be stripped");
+    assert.ok(!card.discTitle.endsWith("[MR-ST"), "Persian half must not remain truncated mid-token");
+    assert.ok(card.discTitle.includes("[تکمیل‌شده]"), "Persian [تکمیل‌شده] segment must be preserved intact");
+    assert.ok(card.discTitle.includes(" | "), "Both EN and FA halves must be budgeted independently");
+
+    assert.ok(card.faExcerpt.includes("«بازیابی کامل تاریخچه"), "Persian task title must be preferred inside «...»");
+    const openG = (card.faExcerpt.match(/«/g) || []).length;
+    const closeG = (card.faExcerpt.match(/»/g) || []).length;
+    assert.equal(openG, closeG, "Every opened Persian guillemet « must be closed with »");
+
+    const forcedTrunc = workerMod.formatMediaFaExcerpt(
+      {
+        summary_fa_excerpt: "گزارش ماموریت اجرایی این تسک مهم: «" + "بازسازی ساختار زیرساختی کلان ".repeat(25) + "»",
+      },
+      "",
+      140
+    );
+    assert.ok(forcedTrunc.endsWith("…»"), `Truncated guillemet excerpt must end cleanly with …», got: ${forcedTrunc}`);
+    assert.equal((forcedTrunc.match(/«/g) || []).length, (forcedTrunc.match(/»/g) || []).length);
+
+    assert.ok(card.text.includes("📂 دسته‌بندی: تحویل تسک‌ها (task-deliveries)"), "Category must use localized Persian display label");
+    assert.ok(!card.text.includes("task-deliveries (task-deliveries)"), "Must never echo raw slug twice");
+
+    assert.ok(card.text.includes("🕒 زمان مخابره:") && card.text.includes("(IRST / UTC+03:30)"), "Timestamp must carry explicit (IRST / UTC+03:30) Tehran label");
   });
 });
 
