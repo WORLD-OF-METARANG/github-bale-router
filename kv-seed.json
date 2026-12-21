@@ -271,5 +271,11 @@
     "project_title_fa": "موتور بازرسی زیرساخت و پایش ۴۰ مخزن متارنگ",
     "project_title_en": "MetaRang 40-Repo Infrastructure Audit Engine",
     "enable_translation": true
+  },
+  "repo:multiverse-foundation": {
+    "team_chat_id": "5436258085",
+    "project_title_fa": "بنیاد متاورس، کامپایلر MFL و سنتزگر ابزارهای IoT متارنگ (REPO-041)",
+    "project_title_en": "MetaRang Multiverse Foundation — MFL Compiler & IoT Synthesizer (REPO-041)",
+    "enable_translation": true
   }
 }
