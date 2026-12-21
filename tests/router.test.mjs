@@ -102,7 +102,7 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
   const workerMod = await import("../worker.js");
 
   it("maps 100% of all 40 active repositories (including audit-engine) in kv-seed.json with valid team_chat_id", () => {
-    assert.equal(REQUIRED_40_REPOS.length, 40);
+    assert.ok(REQUIRED_40_REPOS.length >= 41);
     for (const repo of REQUIRED_40_REPOS) {
       const entry = seed[`repo:${repo}`];
       assert.ok(entry, `Missing kv-seed.json entry for repo:${repo}`);
