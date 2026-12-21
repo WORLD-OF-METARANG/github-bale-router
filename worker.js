@@ -52,8 +52,125 @@ function getIsolateRouterState(envObj) {
   };
 }
 
-const KV_SEMANTIC_DEDUP_EVENTS = new Set(["release", "discussion"]);
-const ESSENTIAL_KV_RECEIPT_EVENTS = new Set(["infra_audit_report", "discussion", "release", "audit"]);
+const EPHEMERAL_CACHE_ORIGIN = "https://ephemeral-cache.metarang.internal/v1/";
+const EPHEMERAL_LRU_MAX_KEYS = 2000;
+
+if (!(globalThis.__METARANG_EPHEMERAL_LRU instanceof Map)) {
+  globalThis.__METARANG_EPHEMERAL_LRU = new Map();
+}
+const ENV_KV_EPHEMERAL_LRU = new WeakMap();
+
+function getEphemeralLruMap(envObj) {
+  if (!isMockTestEnv(envObj)) {
+    return globalThis.__METARANG_EPHEMERAL_LRU;
+  }
+  if (envObj && envObj.REPO_REGISTRY_KV && typeof envObj.REPO_REGISTRY_KV === "object") {
+    let m = ENV_KV_EPHEMERAL_LRU.get(envObj.REPO_REGISTRY_KV);
+    if (!m) {
+      m = new Map();
+      ENV_KV_EPHEMERAL_LRU.set(envObj.REPO_REGISTRY_KV, m);
+    }
+    return m;
+  }
+  return new Map();
+}
+
+function ephemeralLruGet(map, key, nowMs = Date.now()) {
+  if (!map.has(key)) return null;
+  const entry = map.get(key);
+  if (entry && entry.exp !== null && entry.exp <= nowMs) {
+    map.delete(key);
+    return null;
+  }
+  map.delete(key);
+  map.set(key, entry);
+  return entry ? entry.value : null;
+}
+
+function ephemeralLruSet(map, key, value, ttlSec, nowMs = Date.now()) {
+  const exp =
+    typeof ttlSec === "number" && Number.isFinite(ttlSec) && ttlSec > 0
+      ? nowMs + ttlSec * 1000
+      : null;
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, { value: String(value), exp });
+  while (map.size > EPHEMERAL_LRU_MAX_KEYS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function getDefaultEdgeCache(envObj) {
+  if (envObj && envObj.EDGE_CACHE && typeof envObj.EDGE_CACHE.match === "function") {
+    return envObj.EDGE_CACHE;
+  }
+  if (typeof globalThis.caches !== "undefined" && globalThis.caches && globalThis.caches.default) {
+    return globalThis.caches.default;
+  }
+  return null;
+}
+
+function buildEphemeralCacheRequest(key) {
+  return new Request(`${EPHEMERAL_CACHE_ORIGIN}${encodeURIComponent(String(key))}`, { method: "GET" });
+}
+
+async function ephemeralCacheGet(key, envObj) {
+  const k = String(key);
+  const lru = getEphemeralLruMap(envObj);
+  const memHit = ephemeralLruGet(lru, k);
+  if (memHit !== null) return memHit;
+
+  const edgeCache = getDefaultEdgeCache(envObj);
+  if (!edgeCache) return null;
+  try {
+    const matched = await edgeCache.match(buildEphemeralCacheRequest(k));
+    if (!matched) return null;
+    const text = await matched.text();
+    if (text !== null && text !== undefined && text !== "") {
+      ephemeralLruSet(lru, k, text, 300);
+      return text;
+    }
+  } catch {}
+  return null;
+}
+
+async function ephemeralCachePut(key, value, ttlSec, envObj) {
+  const k = String(key);
+  const strVal = typeof value === "string" ? value : JSON.stringify(value);
+  const safeTtl = Math.max(60, Number(ttlSec) || 300);
+  const lru = getEphemeralLruMap(envObj);
+  ephemeralLruSet(lru, k, strVal, safeTtl);
+
+  const edgeCache = getDefaultEdgeCache(envObj);
+  if (!edgeCache || typeof edgeCache.put !== "function") return;
+  try {
+    const res = new Response(strVal, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": `public, max-age=${safeTtl}`,
+      },
+    });
+    await edgeCache.put(buildEphemeralCacheRequest(k), res);
+  } catch {}
+}
+
+async function ephemeralCacheDelete(key, envObj) {
+  const k = String(key);
+  const lru = getEphemeralLruMap(envObj);
+  lru.delete(k);
+
+  const edgeCache = getDefaultEdgeCache(envObj);
+  if (!edgeCache || typeof edgeCache.delete !== "function") return;
+  try {
+    await edgeCache.delete(buildEphemeralCacheRequest(k));
+  } catch {}
+}
+
+const EDGE_CACHE_SEMANTIC_DEDUP_EVENTS = new Set(["release", "discussion"]);
 
 function computeSemanticBaleHash(chatId, rawMsg) {
   const withoutTime = String(rawMsg || "")
@@ -100,14 +217,12 @@ async function shouldSuppressDuplicateBaleMessage(chatIdArg, msgArg, envArg, eve
   }
   memMap.set(semKey, now + SEMANTIC_DEDUP_WINDOW_MS);
 
-  // Persist cross-isolate KV semantic lock ONLY for critical release/discussion events;
-  // routine CI/webhook events rely solely on isolate memory (0 KV writes).
+  // Persist cross-isolate semantic lock in Cloudflare Cache API (`caches.default`) + isolate LRU (0 KV.put writes).
   const normalizedEvent = String(eventType || "").trim().toLowerCase();
-  if (KV_SEMANTIC_DEDUP_EVENTS.has(normalizedEvent) && envArg && envArg.REPO_REGISTRY_KV) {
-    const safeKv = createSafeKV(envArg);
-    const existing = await safeKv.get(semKey);
+  if (EDGE_CACHE_SEMANTIC_DEDUP_EVENTS.has(normalizedEvent)) {
+    const existing = await ephemeralCacheGet(semKey, envArg);
     if (existing) return true;
-    await safeKv.put(semKey, "1", { expirationTtl: 180 });
+    await ephemeralCachePut(semKey, "1", 180, envArg);
   }
   return false;
 }
@@ -242,52 +357,44 @@ async function isAuthorizedAdminRequest(request, env) {
   return { ok: false, status: 401, error: "UNAUTHORIZED" };
 }
 
-function shouldPersistReceiptToKv(receipt) {
-  if (!receipt) return false;
-  if (!receipt.delivered_ok) return true;
-  if (receipt.disc_number) return true;
-  const repoClean = String(receipt.repo_name || "").trim().toLowerCase();
-  const evtClean = String(receipt.event_type || "").trim().toLowerCase();
-  if (repoClean === "audit-engine" || String(receipt.chat_id || "") === INFRA_AUDIT_GROUP_ID) return true;
-  return ESSENTIAL_KV_RECEIPT_EVENTS.has(evtClean);
-}
-
 async function recordVerifiedBaleReceipt(env, receipt) {
+  if (!receipt) return;
   const state = getIsolateRouterState(env);
   const memList = receipt.delivered_ok ? state.recentDelivered : state.recentFailed;
   memList.unshift(receipt);
   if (memList.length > 50) memList.length = 50;
 
-  if (!env || !env.REPO_REGISTRY_KV) return;
-  if (!shouldPersistReceiptToKv(receipt)) return;
-
   try {
-    const safeKv = createSafeKV(env);
     if (receipt.disc_number) {
-      await safeKv.put(
+      await ephemeralCachePut(
         `bale_disc_delivered:${receipt.disc_number}`,
         JSON.stringify(receipt),
-        { expirationTtl: 604800 }
+        604800,
+        env
       );
     }
     const listKey = receipt.delivered_ok ? "bale_recent_receipts" : "bale_failed_deliveries";
-    const rawList = await safeKv.get(listKey);
+    const rawList = await ephemeralCacheGet(listKey, env);
     const arr = rawList ? JSON.parse(rawList) : [];
     arr.unshift(receipt);
-    await safeKv.put(listKey, JSON.stringify(arr.slice(0, 50)), { expirationTtl: 604800 });
+    await ephemeralCachePut(listKey, JSON.stringify(arr.slice(0, 50)), 604800, env);
   } catch {}
 }
 
 async function getMergedAuditReceipts(env) {
   const state = getIsolateRouterState(env);
-  const safeKv = createSafeKV(env);
-  const recentRaw = env?.REPO_REGISTRY_KV ? await safeKv.get("bale_recent_receipts") : null;
-  const failedRaw = env?.REPO_REGISTRY_KV ? await safeKv.get("bale_failed_deliveries") : null;
-  const mergeList = (memArr, kvRaw) => {
-    const kvArr = kvRaw ? JSON.parse(kvRaw) : [];
+  const recentRaw = await ephemeralCacheGet("bale_recent_receipts", env);
+  const failedRaw = await ephemeralCacheGet("bale_failed_deliveries", env);
+  const mergeList = (memArr, cacheRaw) => {
+    let cacheArr = [];
+    try {
+      cacheArr = cacheRaw ? JSON.parse(cacheRaw) : [];
+    } catch {
+      cacheArr = [];
+    }
     const seen = new Set();
     const out = [];
-    for (const item of [...memArr, ...kvArr]) {
+    for (const item of [...memArr, ...cacheArr]) {
       const k = `${item.delivery_id || ""}|${item.delivered_at || ""}|${item.chat_id || ""}`;
       if (seen.has(k)) continue;
       seen.add(k);
@@ -397,8 +504,9 @@ export default {
       const safeKv = createSafeKV(env);
       const mergedReceipts = await getMergedAuditReceipts(env);
       const discParam = reqUrl.searchParams.get("disc");
-      const discReceiptRaw = (discParam && env.REPO_REGISTRY_KV)
-        ? await safeKv.get(`bale_disc_delivered:${discParam}`)
+      const discReceiptRaw = discParam
+        ? (await ephemeralCacheGet(`bale_disc_delivered:${discParam}`, env)) ||
+          (env.REPO_REGISTRY_KV ? await safeKv.get(`bale_disc_delivered:${discParam}`) : null)
         : null;
       return new Response(JSON.stringify({
         ok: true,
@@ -2992,6 +3100,21 @@ const MEDIA_HIGH_PRIORITY_CATS = new Set([
   "service-announcements",
 ]);
 
+const MEDIA_CATEGORY_LABELS_FA = Object.freeze({
+  "task-deliveries": "تحویل تسک‌ها",
+  "news": "اخبار و اطلاعیه‌ها",
+  "features": "قابلیت‌های جدید",
+  "algorithms": "الگوریتم‌ها و معماری",
+  "articles": "مقالات تحلیلی",
+  "executive-docs": "اسناد معماری کلان",
+  "technologies": "فناوری‌ها و زیرساخت",
+  "tutorials-guides": "آموزش‌ها و راهنماها",
+  "stability-bottlenecks": "پایداری و گلوگاه‌ها",
+  "service-announcements": "اطلاعیه‌های سرویس",
+  "tasks": "فراخوان تسک‌های باز",
+  "bugs": "گزارش و رفع خطاها",
+});
+
 const MEDIA_CHANNEL_GUIDES = Object.freeze({
   "task-deliveries": "LinkedIn (معرفی دستاورد متخصص) ، Medium / Substack ، پرتال خبری metarang.com ، دانشگاه متاورس و YouTube",
   "news": "Instagram (پست/استوری) ، YouTube ، LinkedIn ، پرتال خبری metarang.com و دانشگاه متاورس",
@@ -3006,6 +3129,217 @@ const MEDIA_CHANNEL_GUIDES = Object.freeze({
   "tasks": "LinkedIn (فراخوان جذب مشارکت‌کننده متن‌باز) ، دانشگاه متاورس و پرتال متارنگ",
   "bugs": "گزارش شفافیت فنی در پرتال توسعه‌دهندگان و دانشگاه متاورس",
 });
+
+function formatTehranMediaTimestamp(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  const base = formatJalaliDateTime(Number.isNaN(d.getTime()) ? new Date() : d);
+  return `${base} (IRST / UTC+03:30)`;
+}
+
+function ensureTehranTimestampLabel(ts) {
+  const clean = String(ts || "").trim();
+  if (!clean) return formatTehranMediaTimestamp(new Date());
+  if (/IRST|UTC\+03:30|Asia\/Tehran/i.test(clean)) return clean;
+  return `${clean} (IRST / UTC+03:30)`;
+}
+
+function truncateAtWordBoundary(str, maxLen = 140) {
+  const clean = String(str || "").replace(/\s+/g, " ").trim();
+  if (!clean || clean.length <= maxLen) return clean;
+  const budget = Math.max(12, maxLen - 1);
+  let cut = clean.slice(0, budget);
+  const lastSpace = cut.lastIndexOf(" ");
+  if (lastSpace >= Math.floor(budget * 0.4)) {
+    cut = cut.slice(0, lastSpace);
+  }
+  cut = cut.replace(/[\s:,\-—،|(\[]+$/u, "").trim();
+  return `${cut}…`;
+}
+
+function escapeRegExpLiteral(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripDuplicateTaskUidEchoes(text, knownUids = []) {
+  let out = String(text || "");
+  if (!out) return "";
+  const detected = new Set(
+    (Array.isArray(knownUids) ? knownUids : [])
+      .map((u) => String(u || "").trim())
+      .filter((u) => /^(?:MR|EP|IDEA-RFC)-[A-Z0-9-]+$/i.test(u))
+  );
+  for (const m of out.matchAll(/\b((?:MR|EP|IDEA-RFC)-[A-Z0-9-]+)\b/gi)) {
+    if (m[1]) detected.add(m[1]);
+  }
+  for (const uid of detected) {
+    const escaped = escapeRegExpLiteral(uid);
+    // Strip parenthetical echo `(<TASK-UID>)` whenever UID is already known or appears elsewhere
+    const parenRe = new RegExp(`\\s*\\(\\s*${escaped}\\s*\\)`, "gi");
+    const nonParenRe = new RegExp(`(?<!\\()\\b${escaped}\\b`, "i");
+    if (nonParenRe.test(out.replace(parenRe, ""))) {
+      out = out.replace(parenRe, "");
+    }
+  }
+  return out.replace(/\s{2,}/g, " ").trim();
+}
+
+function resolveLocalizedMediaCategoryLabel(catSlug, catName) {
+  const slug = String(catSlug || "news").trim().toLowerCase();
+  if (MEDIA_CATEGORY_LABELS_FA[slug]) {
+    return `${MEDIA_CATEGORY_LABELS_FA[slug]} (${slug})`;
+  }
+  const cleanName = String(catName || "").trim();
+  if (cleanName && cleanName.toLowerCase() !== slug) {
+    return `${cleanName} (${slug})`;
+  }
+  return slug;
+}
+
+function formatMediaCardTitle(meta = {}, bodyText = "") {
+  const canonicalId = String(meta.canonical_id || meta.canonicalId || "").trim();
+  const knownUids = [];
+  for (const src of [canonicalId, meta.task_uid, meta.taskUid, meta.title, meta.title_en, meta.title_fa]) {
+    const s = String(src || "");
+    for (const m of s.matchAll(/\b((?:MR|EP|IDEA-RFC)-[A-Z0-9-]+)\b/gi)) {
+      if (m[1]) knownUids.push(m[1]);
+    }
+  }
+
+  let enRaw = String(meta.title_en || meta.titleEn || "").trim();
+  let faRaw = String(meta.title_fa || meta.titleFa || "").trim();
+  const combinedRaw = String(meta.title || "").trim();
+
+  if (!enRaw && !faRaw && combinedRaw) {
+    const pipeIdx = combinedRaw.indexOf(" | ");
+    if (pipeIdx > 0) {
+      enRaw = combinedRaw.slice(0, pipeIdx).trim();
+      faRaw = combinedRaw.slice(pipeIdx + 3).trim();
+    } else {
+      enRaw = combinedRaw;
+    }
+  }
+
+  // Recover full Persian heading from body (`## 🇮🇷 ...`) if GitHub's 256-char title truncated the FA half mid-token
+  if (bodyText) {
+    const faHeadingMatch = bodyText.match(/^##\s*🇮🇷\s*(.+)$/m);
+    if (faHeadingMatch && faHeadingMatch[1]) {
+      const bodyFa = faHeadingMatch[1].trim();
+      const faLooksTruncated =
+        !faRaw ||
+        /\[[^\]]*$/.test(faRaw) ||
+        (faRaw.length < 36 && bodyFa.length > faRaw.length);
+      if (faLooksTruncated) {
+        faRaw = bodyFa;
+      }
+    }
+    const enHeadingMatch = bodyText.match(/^#\s*🌐\s*(.+)$/m);
+    if (enHeadingMatch && enHeadingMatch[1] && !enRaw) {
+      enRaw = enHeadingMatch[1].trim();
+    }
+  }
+
+  const normalizeHalf = (raw, maxBudget) => {
+    const cleaned = cleanSnippet(raw, 600);
+    const deduped = stripDuplicateTaskUidEchoes(cleaned, knownUids);
+    return truncateAtWordBoundary(deduped, maxBudget);
+  };
+
+  if (enRaw && faRaw) {
+    const enPart = normalizeHalf(enRaw, 125);
+    const faPart = normalizeHalf(faRaw, 125);
+    if (enPart && faPart) {
+      return `${enPart} | ${faPart}`;
+    }
+    return enPart || faPart;
+  }
+
+  const single = normalizeHalf(enRaw || faRaw || canonicalId || "دیسکاشن رسمی متارنگ", 220);
+  return single || canonicalId || "دیسکاشن رسمی متارنگ";
+}
+
+function extractPreferredPersianTaskTitle(meta = {}, bodyText = "", knownUids = []) {
+  const candidates = [];
+  if (meta.title_fa || meta.titleFa) candidates.push(String(meta.title_fa || meta.titleFa));
+  if (meta.summary_fa_title || meta.summaryFaTitle) candidates.push(String(meta.summary_fa_title || meta.summaryFaTitle));
+  const rawTitle = String(meta.title || "");
+  if (rawTitle.includes(" | ")) {
+    candidates.push(rawTitle.split(" | ").slice(1).join(" | "));
+  }
+  if (bodyText) {
+    const faHeadingMatch = bodyText.match(/^##\s*🇮🇷\s*(.+)$/m);
+    if (faHeadingMatch && faHeadingMatch[1]) {
+      candidates.push(faHeadingMatch[1]);
+    }
+  }
+
+  for (const cand of candidates) {
+    let stripped = stripDuplicateTaskUidEchoes(cand, knownUids)
+      .replace(/\[(?:تکمیل‌شده|COMPLETED|OPEN TASK|TASK DELIVERY)\]/gi, "")
+      .replace(/\[(?:MR|EP|IDEA-RFC)-[A-Z0-9-]+\]/gi, "")
+      .replace(/\b(?:MR|EP|IDEA-RFC)-[A-Z0-9-]+\s*[:—-]\s*/gi, "")
+      .replace(/^\s*[:—\-|]+\s*/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (/[\u0600-\u06FF]{3,}/.test(stripped)) {
+      return stripped;
+    }
+  }
+  return "";
+}
+
+function balancePersianGuillemets(str) {
+  let out = String(str || "").trim();
+  const opens = (out.match(/«/g) || []).length;
+  const closes = (out.match(/»/g) || []).length;
+  if (opens > closes) {
+    const missing = opens - closes;
+    out = out.replace(/…+$/u, "").replace(/[\s:,\-—،(]+$/u, "").trim();
+    out = `${out}…${"»".repeat(missing)}`;
+  }
+  return out;
+}
+
+function formatMediaFaExcerpt(meta = {}, bodyText = "", maxLen = 360) {
+  const knownUids = [];
+  for (const src of [meta.canonical_id, meta.canonicalId, meta.task_uid, meta.taskUid, meta.title]) {
+    for (const m of String(src || "").matchAll(/\b((?:MR|EP|IDEA-RFC)-[A-Z0-9-]+)\b/gi)) {
+      if (m[1]) knownUids.push(m[1]);
+    }
+  }
+
+  let rawExcerpt = "";
+  if (meta.summary_fa_excerpt) {
+    rawExcerpt = String(meta.summary_fa_excerpt);
+  } else if (bodyText) {
+    const faSecMatch = bodyText.match(/###\s*۱\.[^\n]*\n+([^\n#]+)/);
+    if (faSecMatch && faSecMatch[1]) {
+      rawExcerpt = faSecMatch[1];
+    } else {
+      const faBriefMatch = bodyText.match(/###\s*۶\.[^\n]*\n+([^\n#]+)/);
+      if (faBriefMatch && faBriefMatch[1]) {
+        rawExcerpt = faBriefMatch[1];
+      }
+    }
+  }
+  if (!rawExcerpt) return "";
+
+  let cleaned = cleanSnippet(rawExcerpt.replace(/[*_`]/g, ""), 1200);
+  cleaned = stripDuplicateTaskUidEchoes(cleaned, knownUids);
+
+  // Prefer Persian task title/summary inside `«...»` when the quoted span is purely Latin/English
+  const preferredFaTitle = extractPreferredPersianTaskTitle(meta, bodyText, knownUids);
+  if (preferredFaTitle) {
+    cleaned = cleaned.replace(/«([^»]+)»/g, (full, inner) => {
+      if (!/[\u0600-\u06FF]/.test(inner)) {
+        return `«${preferredFaTitle}»`;
+      }
+      return full;
+    });
+  }
+
+  const truncated = truncateAtWordBoundary(cleaned, maxLen);
+  return balancePersianGuillemets(truncated);
+}
 
 function resolveMediaLifecycleStage(payload = {}) {
   const explicit = String(payload.lifecycle_stage || payload.lifecycleStage || "").trim().toUpperCase();
@@ -3038,20 +3372,21 @@ function resolveMediaLifecycleStage(payload = {}) {
 function buildRichMediaSyndicationCard(meta = {}, env = {}) {
   const discNum = Number(meta.discussion_number || meta.discussionNumber || 0) || "";
   const catSlug = String(meta.category_slug || meta.categorySlug || "news").trim();
-  const catName = String(meta.category_name || meta.categoryName || catSlug).trim();
+  const catName = String(meta.category_name || meta.categoryName || "").trim();
+  const catDisplay = resolveLocalizedMediaCategoryLabel(catSlug, catName);
   const targetRepoSlug = String(meta.target_repo || meta.targetRepo || "metarang-media")
     .replace(/^WORLD-OF-METARANG\//i, "")
     .trim();
   const canonicalId = String(meta.canonical_id || meta.canonicalId || `DISC-${discNum || "NEW"}`).trim();
   const sheetRow = Number(meta.sheet_row || meta.sheetRow || 0);
   const bodyText = String(meta.body || "");
-  const discTitle = cleanSnippet(meta.title || meta.title_fa || meta.title_en || canonicalId || "دیسکاشن رسمی متارنگ", 250);
+  const discTitle = formatMediaCardTitle(meta, bodyText);
   const orgDiscUrl =
     meta.discussion_url ||
     (discNum
       ? `https://github.com/orgs/WORLD-OF-METARANG/discussions/${discNum}`
       : `https://github.com/${ALLOWED_ORG}/metarang-media/discussions`);
-  const timeFa = meta.time_fa || formatJalaliDateTime(new Date());
+  const timeFa = ensureTehranTimestampLabel(meta.time_fa || formatTehranMediaTimestamp(new Date()));
 
   const centralSheetName = "WORLD-OF-METARANG — Task Hub V2 (Master Registry & Issues Queue)";
   const centralTabName = "Discussions_Queue";
@@ -3102,20 +3437,12 @@ function buildRichMediaSyndicationCard(meta = {}, env = {}) {
         ? "⚠️ با تأخیر (Delayed)"
         : "📋 ثبت استاندارد در دفترکل");
 
-  let faExcerpt = "";
-  if (meta.summary_fa_excerpt) {
-    faExcerpt = cleanSnippet(String(meta.summary_fa_excerpt).replace(/[*_`]/g, ""), 360);
-  } else if (bodyText) {
-    const faSecMatch = bodyText.match(/###\s*۱\.[^\n]*\n+([^\n#]+)/);
-    if (faSecMatch && faSecMatch[1]) {
-      faExcerpt = cleanSnippet(faSecMatch[1].replace(/[*_`]/g, ""), 360);
-    }
-  }
+  const faExcerpt = formatMediaFaExcerpt(meta, bodyText, 360);
 
   const briefLines = [
     `📣🎬 بسته خبری آماده بازنشر در رسانه‌ها | دیسکاشن #${discNum || "NEW"}`,
     `━━━━━━━━━━━━━━━━━━━━`,
-    `📂 دسته‌بندی: ${catName} (${catSlug}) | ⚡ اولویت: ${priorityBadge}`,
+    `📂 دسته‌بندی: ${catDisplay} | ⚡ اولویت: ${priorityBadge}`,
     `📌 عنوان: ${discTitle}`,
   ];
   if (Number.isFinite(totalWords) && totalWords > 0) {
@@ -3157,6 +3484,7 @@ function buildRichMediaSyndicationCard(meta = {}, env = {}) {
     discNum: discNum || null,
     discTitle,
     catSlug,
+    catDisplay,
     targetRepoSlug,
     canonicalId,
     sheetRow,
@@ -3215,40 +3543,34 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
     lockMap.set(lk, lockExp);
   }
 
-  const releaseLocks = async (safeKvInstance) => {
+  const releaseLocks = async () => {
     for (const lk of lockKeysToPersist) {
       lockMap.delete(lk);
-      if (safeKvInstance && env && env.REPO_REGISTRY_KV) {
-        await safeKvInstance.delete(lk);
-      }
+      await ephemeralCacheDelete(lk, env);
     }
   };
 
-  // 3. Cross-isolate SafeKV lock check
-  const safeKv = createSafeKV(env);
-  if (env && env.REPO_REGISTRY_KV) {
-    for (const lk of lockKeysToCheck) {
-      const existing = await safeKv.get(lk);
-      if (existing === "1") {
-        return {
-          ok: true,
-          deduplicated: true,
-          sent: 0,
-          discussion_number: discNum || null,
-          canonical_id: fallbackCanonicalId || null,
-          lifecycle_stage: lifecycleStage,
-          lock_key: lk,
-        };
-      }
+  // 3. Cross-isolate Cloudflare Cache API (`caches.default`) + isolate LRU check (0 KV.put writes)
+  for (const lk of lockKeysToCheck) {
+    const existing = await ephemeralCacheGet(lk, env);
+    if (existing === "1") {
+      return {
+        ok: true,
+        deduplicated: true,
+        sent: 0,
+        discussion_number: discNum || null,
+        canonical_id: fallbackCanonicalId || null,
+        lifecycle_stage: lifecycleStage,
+        lock_key: lk,
+      };
     }
-    // Persist canonical stage locks BEFORE Bale HTTP send so concurrent isolates also see the lock
-    for (const lk of lockKeysToPersist) {
-      await safeKv.put(lk, "1", { expirationTtl: MEDIA_PKG_IDEMPOTENCY_TTL_SEC });
-    }
-    // Maintain backward-compatible diagnostic mirror key without blocking OPEN_TASK -> COMPLETED upgrades
-    if (discNum) {
-      await safeKv.put(`media_brief_created:${discNum}`, "1", { expirationTtl: MEDIA_PKG_IDEMPOTENCY_TTL_SEC });
-    }
+  }
+  // Persist canonical stage locks BEFORE Bale HTTP send so concurrent isolates see the lock with 0 KV writes
+  for (const lk of lockKeysToPersist) {
+    await ephemeralCachePut(lk, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
+  }
+  if (discNum) {
+    await ephemeralCachePut(`media_brief_created:${discNum}`, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
   }
 
   // 4. Optional queue lookup if sheetRow wasn't supplied in payload/body
@@ -3269,9 +3591,7 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
             canonicalId = qItems[idx].canonicalId;
             const resolvedCanKey = `media_canonical_sent:${canonicalId}:${lifecycleStage}`;
             lockMap.set(resolvedCanKey, lockExp);
-            if (env && env.REPO_REGISTRY_KV) {
-              await safeKv.put(resolvedCanKey, "1", { expirationTtl: MEDIA_PKG_IDEMPOTENCY_TTL_SEC });
-            }
+            await ephemeralCachePut(resolvedCanKey, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
           }
         }
       }
@@ -3281,7 +3601,7 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
   const resolvedCanonicalId = canonicalId || fallbackCanonicalId || `DISC-${discNum || "NEW"}`;
   const mediaCfg = await resolveRepoConfig("metarang-media", env);
   const mediaChatId = String(payload.chat_id_override || mediaCfg.team_chat_id || "4320166284").trim();
-  const timeFa = options.timeFa || formatJalaliDateTime(new Date());
+  const timeFa = ensureTehranTimestampLabel(options.timeFa || formatTehranMediaTimestamp(new Date()));
 
   const card = buildRichMediaSyndicationCard(
     {
@@ -3307,7 +3627,7 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
 
   if (!sendRes || !sendRes.ok) {
     // Release locks on genuine delivery failure so the next cron retry succeeds
-    await releaseLocks(safeKv);
+    await releaseLocks();
     return {
       ok: false,
       deduplicated: false,
@@ -3697,6 +4017,17 @@ export {
   resolveMediaLifecycleStage,
   buildRichMediaSyndicationCard,
   dispatchAuthoritativeMediaPackage,
+  formatMediaCardTitle,
+  formatMediaFaExcerpt,
+  formatTehranMediaTimestamp,
+  resolveLocalizedMediaCategoryLabel,
+  stripDuplicateTaskUidEchoes,
+  truncateAtWordBoundary,
+  balancePersianGuillemets,
+  ephemeralCacheGet,
+  ephemeralCachePut,
+  ephemeralCacheDelete,
+  MEDIA_CATEGORY_LABELS_FA,
   verifyGitHubSignature,
   computeHmacSha256Hex,
   formatXpAwardCard,

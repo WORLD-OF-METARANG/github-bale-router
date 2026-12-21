@@ -11,6 +11,12 @@ on:
       - "package*.json"
       - ".github/workflows/deploy-worker.yml"
   workflow_dispatch:
+    inputs:
+      sync_kv:
+        description: "Force diff-only kv-seed.json sync to Cloudflare KV"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -27,7 +33,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -39,11 +45,28 @@ jobs:
 
       - name: Check whether kv-seed.json changed
         id: seed-diff
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
+          FORCE_SYNC_KV: ${{ inputs.sync_kv }}
         run: |
           set -euo pipefail
           if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
-            echo "should_sync=true" >> "$GITHUB_OUTPUT"
-            echo "Manual workflow_dispatch detected: enabling diff-only /admin/sync-repos."
+            if [ "${FORCE_SYNC_KV:-false}" = "true" ]; then
+              echo "should_sync=true" >> "$GITHUB_OUTPUT"
+              echo "Manual workflow_dispatch with sync_kv=true: enabling diff-only /admin/sync-repos."
+            else
+              echo "should_sync=false" >> "$GITHUB_OUTPUT"
+              echo "Manual workflow_dispatch with sync_kv=false: skipping /admin/sync-repos (0 KV writes)."
+            fi
+          elif [ -n "${EVENT_BEFORE:-}" ] && [ "${EVENT_BEFORE}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+            if git diff --name-only "${EVENT_BEFORE}" "${EVENT_SHA}" | grep -qx "kv-seed.json"; then
+              echo "should_sync=true" >> "$GITHUB_OUTPUT"
+              echo "kv-seed.json changed in push diff (${EVENT_BEFORE}..${EVENT_SHA}): enabling diff-only /admin/sync-repos."
+            else
+              echo "should_sync=false" >> "$GITHUB_OUTPUT"
+              echo "kv-seed.json unchanged in push diff: skipping /admin/sync-repos (0 redundant KV writes)."
+            fi
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1 && git diff --name-only HEAD~1 HEAD | grep -qx "kv-seed.json"; then
             echo "should_sync=true" >> "$GITHUB_OUTPUT"
             echo "kv-seed.json changed in commit diff: enabling diff-only /admin/sync-repos."
