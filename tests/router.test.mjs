@@ -1635,5 +1635,210 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
     assert.ok(r6.digest_text.includes("Rapid Bug #4"));
     assert.ok(r6.digest_text.includes("Rapid Bug #6"));
   });
+
+  it("MR-MEDIA-DEDUP-AND-REGRESSION-GUARD-01: prevents Discussion #144 dual broadcast across RPC, webhook & HTTP /api/media-package, emits rich K129..U129 card, formats task-hub (PR-123) cleanly, and permits OPEN_TASK -> COMPLETED once", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/sendMessage")) {
+        sent.push({ url: u, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 9000 + sent.length } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    };
+
+    try {
+      const canonicalId = "DELIVERY:task-hub:MR-BALE-DYNAMIC-UI-AND-KV-FAILSAFE-01:PR-123";
+      const kv = createMemoryKV(seed);
+      const env = {
+        REPO_REGISTRY_KV: kv,
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+        XP_AWARD_HMAC_SECRET: TEST_GH_SECRET,
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "4812582801",
+      };
+
+      const rpc = new workerMod.BaleRouterRPC({}, env);
+
+      // 1. Primary RPC dispatch for Discussion #144 (Row 129, COMPLETED delivery with raw task-hub#123 in title)
+      const rpcRes1 = await rpc.notifyMediaPackage({
+        discussion_number: 144,
+        canonical_id: canonicalId,
+        sheet_row: 129,
+        category_slug: "task-deliveries",
+        category_name: "Task Deliveries",
+        target_repo: "task-hub",
+        lifecycle_stage: "COMPLETED",
+        title: "[COMPLETED] MR-BALE-DYNAMIC-UI-AND-KV-FAILSAFE-01: SafeKV Shield — task-hub#123 (+2250 XP)",
+        specialist_github: "hosseinqadiri",
+        citizen_id: "HM-2000001",
+        final_xp: 2250,
+        sla_status: "ON_TIME",
+        total_prose_words: 810,
+        summary_fa_excerpt: "توسعه سپر SafeKV و رابط کاربری ۳ ربات بله با ارجاع Issue task-hub#122.",
+      });
+
+      assert.equal(rpcRes1.ok, true);
+      assert.equal(rpcRes1.deduplicated, false);
+      assert.equal(rpcRes1.sent, 1);
+      assert.equal(sent.length, 1);
+
+      const deliveredText = sent[0].body.text;
+      assert.ok(deliveredText.includes("دیسکاشن #144"));
+      assert.ok(deliveredText.includes("📊 موقعیت دقیق برداشت و ثبت در گوگل شیت مرکزی:"));
+      assert.ok(deliveredText.includes("سطر 129"));
+      for (const col of ["A129", "K129", "L129", "M129", "N129", "O129", "P129", "Q129", "R129", "S129", "T129", "U129"]) {
+        assert.ok(deliveredText.includes(col), `Rich 3-block card must contain exact cell coordinate ${col}`);
+      }
+      assert.ok(deliveredText.includes("📡 کانال‌های پیشنهادی بازنشر:"));
+      assert.ok(deliveredText.includes("#MetaRang"));
+      assert.ok(deliveredText.includes("task-hub (PR-123)"), "task-hub#123 must render cleanly as task-hub (PR-123)");
+      assert.ok(!deliveredText.includes("task-hub123"), "Must NEVER collapse task-hub#123 into task-hub123");
+      assert.ok(deliveredText.includes("task-hub (Issue-122)"), "Issue task-hub#122 must render cleanly as task-hub (Issue-122)");
+
+      // Verify both shared canonical locks are persisted in SafeKV
+      const safeKv = workerMod.createSafeKV(env);
+      assert.equal(await safeKv.get("media_pkg_sent:144:COMPLETED"), "1");
+      assert.equal(await safeKv.get(`media_canonical_sent:${canonicalId}:COMPLETED`), "1");
+
+      // 2. Simulate 500ms-later GitHub `discussion.created` webhook for Discussion #144 -> MUST deduplicate (0 extra sends)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const webhookTasks = [];
+      const webhookReq = await signGitHubRequest(workerMod, "https://router.metarang.com/", "discussion", "disc-144-created", {
+        action: "created",
+        repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "world-of-metarang-governance-app[bot]", type: "Bot" },
+        discussion: {
+          number: 144,
+          title: "[COMPLETED] MR-BALE-DYNAMIC-UI-AND-KV-FAILSAFE-01: SafeKV Shield — task-hub#123 (+2250 XP)",
+          html_url: "https://github.com/WORLD-OF-METARANG/metarang-media/discussions/144",
+          category: { slug: "task-deliveries", name: "Task Deliveries" },
+          body: `<!-- METARANG-CANONICAL-DISC-ID: ${canonicalId} -->\n<!-- METARANG-SHEET-ROW: 129 -->\nWORLD-OF-METARANG/task-hub | HM-2000001 | +2250 XP`,
+        },
+      });
+      const whRes = await workerMod.default.fetch(webhookReq, env, { waitUntil(p) { webhookTasks.push(p); } });
+      assert.equal(whRes.status, 200);
+      await Promise.all(webhookTasks);
+      assert.equal(sent.length, 1, "Webhook 500ms after RPC MUST NOT emit a duplicate Bale sendMessage");
+
+      // 3. Repeated RPC retry (including force_retry) -> MUST return deduplicated=true, sent=0
+      const rpcRetry = await rpc.notifyMediaPackage({
+        discussion_number: 144,
+        canonical_id: canonicalId,
+        sheet_row: 129,
+        category_slug: "task-deliveries",
+        target_repo: "task-hub",
+        lifecycle_stage: "COMPLETED",
+        force_retry: true,
+      });
+      assert.equal(rpcRetry.ok, true);
+      assert.equal(rpcRetry.deduplicated, true);
+      assert.equal(rpcRetry.sent, 0);
+      assert.equal(sent.length, 1);
+
+      // 4. Signed HTTP POST /api/media-package for same Discussion #144 -> MUST also share lock & deduplicate
+      const httpBody = JSON.stringify({
+        discussion_number: 144,
+        canonical_id: canonicalId,
+        sheet_row: 129,
+        category_slug: "task-deliveries",
+        target_repo: "task-hub",
+        lifecycle_stage: "COMPLETED",
+      });
+      const httpSig = `sha256=${await workerMod.computeHmacSha256Hex(httpBody, TEST_GH_SECRET)}`;
+      const httpReq = new Request("https://router.metarang.com/api/media-package", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-MetaRang-Signature-256": httpSig,
+        },
+        body: httpBody,
+      });
+      const httpRes = await workerMod.default.fetch(httpReq, env, { waitUntil() {} });
+      assert.equal(httpRes.status, 200);
+      const httpJson = await httpRes.json();
+      assert.equal(httpJson.ok, true);
+      assert.equal(httpJson.deduplicated, true);
+      assert.equal(httpJson.sent, 0);
+      assert.equal(sent.length, 1, "Exact Bale API sendMessage count across RPC + webhook + retry + HTTP MUST be 1");
+
+      // 5. Lifecycle stage upgrade on same Discussion (OPEN_TASK -> COMPLETED) IS permitted strictly once per stage (total 2)
+      const stageSentBefore = sent.length;
+      const kv2 = createMemoryKV(seed);
+      const env2 = { ...env, REPO_REGISTRY_KV: kv2 };
+      const rpc2 = new workerMod.BaleRouterRPC({}, env2);
+
+      // Stage 1: OPEN_TASK
+      const openRpc = await rpc2.notifyMediaPackage({
+        discussion_number: 144,
+        canonical_id: "TASK:MR-MEDIA-DEDUP-AND-REGRESSION-GUARD-01",
+        sheet_row: 130,
+        category_slug: "tasks",
+        target_repo: "task-hub",
+        lifecycle_stage: "OPEN_TASK",
+        title: "[OPEN TASK] MR-MEDIA-DEDUP-AND-REGRESSION-GUARD-01: Issue task-hub#124",
+      });
+      assert.equal(openRpc.ok, true);
+      assert.equal(openRpc.deduplicated, false);
+      assert.equal(openRpc.sent, 1);
+      assert.equal(sent.length - stageSentBefore, 1);
+
+      // Duplicate OPEN_TASK webhook -> blocked
+      const openWhTasks = [];
+      const openWhReq = await signGitHubRequest(workerMod, "https://router.metarang.com/", "discussion", "disc-144-open-dup", {
+        action: "created",
+        repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri", type: "User" },
+        discussion: {
+          number: 144,
+          title: "[OPEN TASK] MR-MEDIA-DEDUP-AND-REGRESSION-GUARD-01",
+          html_url: "https://github.com/WORLD-OF-METARANG/metarang-media/discussions/144",
+          category: { slug: "tasks", name: "Tasks" },
+          body: "<!-- METARANG-CANONICAL-DISC-ID: TASK:MR-MEDIA-DEDUP-AND-REGRESSION-GUARD-01 -->\n<!-- METARANG-SHEET-ROW: 130 -->",
+        },
+      });
+      await workerMod.default.fetch(openWhReq, env2, { waitUntil(p) { openWhTasks.push(p); } });
+      await Promise.all(openWhTasks);
+      assert.equal(sent.length - stageSentBefore, 1);
+
+      // Stage 2: Upgrade SAME Discussion #144 from OPEN_TASK -> COMPLETED -> permitted ONCE!
+      const compWhTasks = [];
+      const compWhReq = await signGitHubRequest(workerMod, "https://router.metarang.com/", "discussion", "disc-144-comp-upgrade", {
+        action: "edited",
+        repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "world-of-metarang-governance-app[bot]", type: "Bot" },
+        discussion: {
+          number: 144,
+          title: "[COMPLETED] MR-MEDIA-DEDUP-AND-REGRESSION-GUARD-01 — task-hub#125 (+625 XP)",
+          html_url: "https://github.com/WORLD-OF-METARANG/metarang-media/discussions/144",
+          category: { slug: "tasks", name: "Tasks" },
+          body: "<!-- METARANG-CANONICAL-DISC-ID: TASK:MR-MEDIA-DEDUP-AND-REGRESSION-GUARD-01 -->\n<!-- METARANG-SHEET-ROW: 130 -->\n**[COMPLETED]** HM-2000001 +625 XP",
+        },
+      });
+      await workerMod.default.fetch(compWhReq, env2, { waitUntil(p) { compWhTasks.push(p); } });
+      await Promise.all(compWhTasks);
+      assert.equal(sent.length - stageSentBefore, 2, "OPEN_TASK -> COMPLETED upgrade on same Discussion MUST be permitted once (total 2)");
+
+      // Duplicate COMPLETED RPC on same Discussion #144 -> blocked (still 2)
+      const compDupRpc = await rpc2.notifyMediaPackage({
+        discussion_number: 144,
+        canonical_id: "TASK:MR-MEDIA-DEDUP-AND-REGRESSION-GUARD-01",
+        sheet_row: 130,
+        category_slug: "task-deliveries",
+        target_repo: "task-hub",
+        lifecycle_stage: "COMPLETED",
+      });
+      assert.equal(compDupRpc.ok, true);
+      assert.equal(compDupRpc.deduplicated, true);
+      assert.equal(compDupRpc.sent, 0);
+      assert.equal(sent.length - stageSentBefore, 2, "Total sends across OPEN_TASK + COMPLETED lifecycle stages MUST be exactly 2 (1 per stage)");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
+
 

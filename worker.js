@@ -118,6 +118,9 @@ const XP_AWARD_IDEMPOTENCY_TTL_SEC = 604800; // 7 days
 const XP_AWARD_TIMESTAMP_SKEW_SEC = 300; // 5-minute replay window
 const PROD_ISOLATE_XP_LOCKS = new Map();
 const ENV_KV_XP_LOCKS = new WeakMap();
+const MEDIA_PKG_IDEMPOTENCY_TTL_SEC = 604800; // 7 days
+const PROD_ISOLATE_MEDIA_LOCKS = new Map();
+const ENV_KV_MEDIA_LOCKS = new WeakMap();
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 import KV_SEED_FALLBACK from "./kv-seed.json" with { type: "json" };
@@ -160,6 +163,21 @@ function getXpIdempotencyLockMap(envObj) {
     if (!m) {
       m = new Map();
       ENV_KV_XP_LOCKS.set(envObj.REPO_REGISTRY_KV, m);
+    }
+    return m;
+  }
+  return new Map();
+}
+
+function getMediaDedupLockMap(envObj) {
+  if (!isMockTestEnv(envObj)) {
+    return PROD_ISOLATE_MEDIA_LOCKS;
+  }
+  if (envObj && envObj.REPO_REGISTRY_KV && typeof envObj.REPO_REGISTRY_KV === "object") {
+    let m = ENV_KV_MEDIA_LOCKS.get(envObj.REPO_REGISTRY_KV);
+    if (!m) {
+      m = new Map();
+      ENV_KV_MEDIA_LOCKS.set(envObj.REPO_REGISTRY_KV, m);
     }
     return m;
   }
@@ -422,6 +440,12 @@ export default {
     // POST /api/historical-specialist-summary (Header: X-MetaRang-Signature-256: sha256=<hex>)
     if (request.method === "POST" && url.pathname === "/api/historical-specialist-summary") {
       return handleHistoricalSpecialistSummaryWebhook(request, env);
+    }
+
+    // 3c. Signed HMAC-SHA256 / Admin Authoritative Media Syndication Package Endpoint (MR-MEDIA-DEDUP-AND-REGRESSION-GUARD-01)
+    // POST /api/media-package (Header: X-MetaRang-Signature-256 or Authorization: Bearer <ADMIN_SYNC_TOKEN>)
+    if (request.method === "POST" && url.pathname === "/api/media-package") {
+      return handleMediaPackageWebhook(request, env);
     }
 
     // 4. GitHub Organization Webhook Endpoint
@@ -1151,9 +1175,12 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
   }
 
   // ----------------------------------------------------------------------------
-  // EVENT 11: OFFICIAL DISCUSSION -> MEDIA BRIEF WITH CENTRAL SHEET ROW & CELL COORDINATES
+  // EVENT 11: OFFICIAL DISCUSSION -> AUTHORITATIVE RICH 3-BLOCK MEDIA BRIEF
+  // Shares exact canonical dedup locks & rich formatter with BaleRouterRPC.notifyMediaPackage & POST /api/media-package
   // ----------------------------------------------------------------------------
-  else if (eventType === "discussion") {
+  let handledDiscussionAuthoritatively = false;
+  if (eventType === "discussion") {
+    handledDiscussionAuthoritatively = true;
     const action = payload.action || "";
     const disc = payload.discussion || {};
     const bodyText = String(disc.body || "");
@@ -1163,150 +1190,41 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
       action === "edited" &&
       String(sender.login || "").toLowerCase() === "hosseinqadiri" &&
       Boolean(broadcastStamp);
+    const inferredStage = resolveMediaLifecycleStage({
+      title: disc.title || "",
+      body: bodyText,
+      category_slug: disc.category?.slug || "general",
+    });
+    const isCompletedStageUpgrade = action === "edited" && !broadcastStamp && inferredStage === "COMPLETED";
 
-    if (action === "created" || isOwnerStampedReplay) {
+    if (action === "created" || isOwnerStampedReplay || isCompletedStageUpgrade) {
       const catSlug = disc.category?.slug || "general";
-      const catName = disc.category?.name || catSlug;
       if (!["active-media-status", "specialist-rankings"].includes(catSlug)) {
-        const kvDedupKey = broadcastStamp
-          ? `media_brief_sent:${disc.number}:${broadcastStamp}`
-          : `media_brief_created:${disc.number}`;
-        let alreadyDispatched = false;
-        const safeKv = createSafeKV(env);
-        if (env.REPO_REGISTRY_KV) {
-          alreadyDispatched = (await safeKv.get(kvDedupKey)) === "1";
-        }
+        const canMatch = bodyText.match(/<!--\s*METARANG-CANONICAL-DISC-ID:\s*([^\s>]+)\s*-->/);
+        const rowTagMatch = bodyText.match(/<!--\s*METARANG-SHEET-ROW:\s*(\d+)\s*-->/);
+        const targetRepoMatch = bodyText.match(/WORLD-OF-METARANG\/([a-z0-9.-]+)/i);
 
-        if (!alreadyDispatched) {
-          if (env.REPO_REGISTRY_KV) {
-            await safeKv.put(kvDedupKey, "1", { expirationTtl: 604800 });
-          }
-
-          const discNum = disc.number || "";
-          const discTitle = cleanSnippet(disc.title || "دیسکاشن رسمی متارنگ", 250);
-          const orgDiscUrl = discNum
-            ? `https://github.com/orgs/WORLD-OF-METARANG/discussions/${discNum}`
-            : (disc.html_url || `${repoUrl}/discussions`);
-
-          const canMatch = bodyText.match(/<!--\s*METARANG-CANONICAL-DISC-ID:\s*([^\s>]+)\s*-->/);
-          let canonicalId = canMatch ? canMatch[1].trim() : `DISC-${discNum}`;
-          const rowTagMatch = bodyText.match(/<!--\s*METARANG-SHEET-ROW:\s*(\d+)\s*-->/);
-          let sheetRow = rowTagMatch ? Number(rowTagMatch[1]) : 0;
-
-          const targetRepoMatch = bodyText.match(/WORLD-OF-METARANG\/([a-z0-9.-]+)/i);
-          const targetRepoSlug = targetRepoMatch ? targetRepoMatch[1] : repoName;
-
-          if (!sheetRow) {
-            try {
-              const qResp = await fetch("https://raw.githubusercontent.com/WORLD-OF-METARANG/task-hub/main/ledger/discussions-publication-queue.json");
-              if (qResp.ok) {
-                const qJson = await qResp.json();
-                const qItems = Array.isArray(qJson.items) ? qJson.items : [];
-                const idx = qItems.findIndex(
-                  (it) =>
-                    (discNum && Number(it.discussionNumber) === Number(discNum)) ||
-                    (canonicalId && it.canonicalId === canonicalId)
-                );
-                if (idx >= 0) {
-                  sheetRow = Number(qItems[idx].sheetRow || idx + 2);
-                  if (!canMatch && qItems[idx].canonicalId) canonicalId = qItems[idx].canonicalId;
-                }
-              }
-            } catch {}
-          }
-
-          const centralSheetName = "WORLD-OF-METARANG — Task Hub V2 (Master Registry & Issues Queue)";
-          const centralTabName = "Discussions_Queue";
-          const rowCoordText = sheetRow > 1
-            ? `سطر ${sheetRow} (کد رهگیری سلول A${sheetRow}: ${canonicalId})`
-            : `کد رهگیری ستون A: ${canonicalId} (همگام‌سازی خودکار ۱۰ دقیقه‌ای)`;
-          const readCellsText = sheetRow > 1
-            ? `عنوان EN/FA در K${sheetRow} و L${sheetRow} | متن کامل انگلیسی در M${sheetRow} | متن کامل فارسی در N${sheetRow} | لینک مرجع کد در O${sheetRow}`
-            : `ستون‌های K و L (عناوین) | ستون M (متن کامل انگلیسی) | ستون N (متن کامل فارسی) | ستون O (لینک مرجع کد)`;
-          const writeCellsText = sheetRow > 1
-            ? `لینکدین در P${sheetRow} | مدیوم/ساب‌استک در Q${sheetRow} | اینستاگرام در R${sheetRow} | پرتال سایت در S${sheetRow} | یوتیوب در T${sheetRow} | دانشگاه متاورس در U${sheetRow}`
-            : `ستون P (لینکدین) | ستون Q (مدیوم/ساب‌استک) | ستون R (اینستاگرام) | ستون S (پرتال سایت) | ستون T (یوتیوب) | ستون U (دانشگاه متاورس)`;
-
-          const highPriorityCats = ["task-deliveries", "news", "features", "stability-bottlenecks", "service-announcements"];
-          const priorityBadge = highPriorityCats.includes(catSlug)
-            ? "🔥 ویژه (اقدام اولویت‌دار رسانه)"
-            : "📌 استاندارد (تقویم محتوایی)";
-          const channelGuides = {
-            "task-deliveries": "LinkedIn (معرفی دستاورد متخصص) ، Medium / Substack ، پرتال خبری metarang.com ، دانشگاه متاورس و YouTube",
-            "news": "Instagram (پست/استوری) ، YouTube ، LinkedIn ، پرتال خبری metarang.com و دانشگاه متاورس",
-            "features": "YouTube (ویدیوی معرفی قابلیت) ، دانشگاه متاورس ، Instagram ، LinkedIn و پرتال خبری metarang.com",
-            "algorithms": "دانشگاه متاورس (مقاله علمی) ، YouTube (تحلیل الگوریتم) ، Medium & Substack ، LinkedIn و پرتال متارنگ",
-            "articles": "دانشگاه متاورس (مقاله مرجع) ، YouTube ، Medium & Substack ، LinkedIn و پرتال متارنگ",
-            "executive-docs": "دانشگاه متاورس (سند معماری کلان) ، YouTube (ارائه مدیریتی) ، LinkedIn ، Medium & Substack و پرتال متارنگ",
-            "technologies": "دانشگاه متاورس (معماری فناوری) ، YouTube (معرفی پشته فنی) ، LinkedIn و Medium",
-            "tutorials-guides": "دانشگاه متاورس (درس‌نامه آموزشی) ، YouTube (ویدیوی آموزشی) ، Medium & Substack و LinkedIn",
-            "stability-bottlenecks": "دانشگاه متاورس ، YouTube ، LinkedIn & Medium (گزارش مهندسی مقیاس‌پذیری) و پرتال متارنگ",
-            "service-announcements": "LinkedIn ، پرتال رسمی metarang.com ، دانشگاه متاورس و YouTube",
-            "tasks": "LinkedIn (فراخوان جذب مشارکت‌کننده متن‌باز) ، دانشگاه متاورس و پرتال متارنگ",
-            "bugs": "گزارش شفافیت فنی در پرتال توسعه‌دهندگان و دانشگاه متاورس"
-          };
-          const recommendedChannels = channelGuides[catSlug] || "LinkedIn ، Medium / Substack ، Instagram ، پرتال metarang.com ، YouTube ، دانشگاه متاورس";
-          const safeCatTag = catSlug.replace(/[^a-zA-Z0-9]/g, "_");
-          const safeRepoTag = targetRepoSlug.replace(/[^a-zA-Z0-9]/g, "_");
-          const hashtags = `#MetaRang #WORLD_OF_METARANG #OpenSource #${safeCatTag} #${safeRepoTag}`;
-
-          const citizenMatch = bodyText.match(/HM-\d{7}/);
-          const xpMatch = bodyText.match(/\+?([0-9][0-9,.]*)\s*XP/i);
-          const wordsMatch = bodyText.match(/Total Analytical Depth:\*\*\s*`?(\d+)`?\s*pure prose words/i);
-          const slaOnTime = /ON[-_ ]TIME|بدون تأخیر/i.test(bodyText);
-          const slaDelayed = /DELAYED|با تأخیر/i.test(bodyText);
-          const slaLabel = slaOnTime
-            ? "✅ بدون تأخیر (On-Time SLA)"
-            : (slaDelayed ? "⚠️ با تأخیر (Delayed)" : "📋 ثبت استاندارد در دفترکل");
-
-          let faExcerpt = "";
-          const faSecMatch = bodyText.match(/###\s*۱\.[^\n]*\n+([^\n#]+)/);
-          if (faSecMatch && faSecMatch[1]) {
-            faExcerpt = cleanSnippet(faSecMatch[1].replace(/[*_`]/g, ""), 360);
-          }
-
-          const briefLines = [
-            `📣🎬 بسته خبری آماده بازنشر در رسانه‌ها | دیسکاشن #${discNum}`,
-            `━━━━━━━━━━━━━━━━━━━━`,
-            `📂 دسته‌بندی: ${catName} (${catSlug}) | ⚡ اولویت: ${priorityBadge}`,
-            `📌 عنوان: ${discTitle}`,
-          ];
-          if (wordsMatch) {
-            const totW = Number(wordsMatch[1]);
-            const readM = Math.max(4, Math.round(totW / 190));
-            briefLines.push(`📖 عمق محتوای دوزبانه: ${totW} کلمه تحلیلی (~${readM} دقیقه مطالعه کامل)`);
-          }
-          if (citizenMatch || xpMatch) {
-            briefLines.push(
-              `👨‍💻 متخصص: ${citizenMatch ? citizenMatch[0] : "تیم توسعه متارنگ"} | 🏆 امتیاز: ${xpMatch ? xpMatch[1] + " XP" : "ثبت در دفترکل"}`,
-              `⏱ وضعیت تحویل: ${slaLabel}`
-            );
-          }
-          briefLines.push(
-            `━━━━━━━━━━━━━━━━━━━━`,
-            `📊 موقعیت دقیق برداشت و ثبت در گوگل شیت مرکزی:`,
-            `🗂 نام شیت: ${centralSheetName}`,
-            `📑 نام تب (کاربرگ): ${centralTabName}`,
-            `📍 شماره سطر: ${rowCoordText}`,
-            `📥 سلول‌های برداشت محتوا: ${readCellsText}`,
-            `📤 سلول‌های ثبت لینک بازنشر: ${writeCellsText}`
-          );
-          if (env.CENTRAL_SHEET_URL) {
-            briefLines.push(`🔗 دسترسی به شیت مرکزی: ${env.CENTRAL_SHEET_URL}`);
-          }
-          briefLines.push(`━━━━━━━━━━━━━━━━━━━━`);
-          if (faExcerpt) {
-            briefLines.push(`📝 چکیده واقعه برای تیم محتوا:`, faExcerpt, ``);
-          }
-          briefLines.push(
-            `📡 کانال‌های پیشنهادی بازنشر: ${recommendedChannels}`,
-            `🏷 هشتگ‌های پیشنهادی: ${hashtags}`,
-            `🕒 زمان مخابره: ${timeFa}`,
-            `🔗 لینک مستقیم دیسکاشن در صفحه اصلی سازمان (FA/EN + JSON-LD):`,
-            orgDiscUrl
-          );
-          queueMessage(teamChatId, briefLines.join("\n"));
-        }
+        await dispatchAuthoritativeMediaPackage(
+          {
+            discussion_number: disc.number || 0,
+            discussion_url: disc.number
+              ? `https://github.com/orgs/WORLD-OF-METARANG/discussions/${disc.number}`
+              : (disc.html_url || `${repoUrl}/discussions`),
+            category_slug: catSlug,
+            category_name: disc.category?.name || catSlug,
+            canonical_id: canMatch ? canMatch[1].trim() : "",
+            sheet_row: rowTagMatch ? Number(rowTagMatch[1]) : 0,
+            target_repo: targetRepoMatch ? targetRepoMatch[1] : repoName,
+            title: disc.title || "دیسکاشن رسمی متارنگ",
+            body: bodyText,
+            specialist_github: disc.user?.login || sender.login || "metarang-media",
+            broadcast_stamp: broadcastStamp,
+            lifecycle_stage: inferredStage,
+            chat_id_override: teamChatId,
+          },
+          env,
+          { transport: "webhook", deliveryId, timeFa }
+        );
       }
     }
   }
@@ -1342,22 +1260,24 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
 
   // ----------------------------------------------------------------------------
   // FAN-OUT TO DYNAMICALLY SUBSCRIBED GROUPS (`/config` + Preset/Custom Fields)
-  // Skipped for routine push/star/fork/comment events (preserves 0 KV reads on pushes)
+  // Skipped for routine push/star/fork/comment events & authoritative discussion dispatches
   // ----------------------------------------------------------------------------
-  const dynamicEvent = buildDynamicEventFromGitHub({
-    eventType,
-    deliveryId,
-    payload,
-    repoName,
-    repoFullName,
-    repoUrl,
-    projectName,
-    timeFa,
-  });
-  if (dynamicEvent) {
-    await dispatchToSubscribedGroups(dynamicEvent, env, sendWithThreeBotPool, {
-      alreadyNotifiedChatIds: [...notifiedChatIds],
+  if (!handledDiscussionAuthoritatively) {
+    const dynamicEvent = buildDynamicEventFromGitHub({
+      eventType,
+      deliveryId,
+      payload,
+      repoName,
+      repoFullName,
+      repoUrl,
+      projectName,
+      timeFa,
     });
+    if (dynamicEvent) {
+      await dispatchToSubscribedGroups(dynamicEvent, env, sendWithThreeBotPool, {
+        alreadyNotifiedChatIds: [...notifiedChatIds],
+      });
+    }
   }
 }
 
@@ -3003,9 +2923,27 @@ function formatJalaliDateTime(date) {
   }
 }
 
+function formatCleanRepoEntityRefs(str, defaultKind = "PR") {
+  if (!str) return "";
+  const text = String(str);
+  return text
+    .replace(
+      /(issue|issues|closes|fixes|resolves|refs|ایشو)\s+((?:[a-zA-Z0-9._-]+\/)?[a-zA-Z0-9._-]+)#(\d+)\b/gi,
+      (_m, verb, repoRef, num) => `${verb} ${repoRef} (Issue-${num})`
+    )
+    .replace(
+      /\b([a-zA-Z0-9][a-zA-Z0-9._-]*)#(\d+)\b/g,
+      (_m, repoRef, num) => `${repoRef} (${defaultKind}-${num})`
+    )
+    .replace(
+      /(تحویل مخزن\s+[a-zA-Z0-9._-]+)\s*\(#(\d+)\)/g,
+      (_m, prefix, num) => `${prefix} (PR-${num})`
+    );
+}
+
 function cleanSnippet(str, maxLen = 500) {
   if (!str) return "";
-  let cleaned = str
+  let cleaned = formatCleanRepoEntityRefs(String(str))
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/```[\s\S]*?```/g, "[کد]")
     .replace(/[#*`>]/g, "")
@@ -3015,6 +2953,428 @@ function cleanSnippet(str, maxLen = 500) {
     cleaned = cleaned.slice(0, maxLen) + "\n...(ادامه در لینک گیت‌هاب)";
   }
   return cleaned;
+}
+
+const MEDIA_HIGH_PRIORITY_CATS = new Set([
+  "task-deliveries",
+  "news",
+  "features",
+  "stability-bottlenecks",
+  "service-announcements",
+]);
+
+const MEDIA_CHANNEL_GUIDES = Object.freeze({
+  "task-deliveries": "LinkedIn (معرفی دستاورد متخصص) ، Medium / Substack ، پرتال خبری metarang.com ، دانشگاه متاورس و YouTube",
+  "news": "Instagram (پست/استوری) ، YouTube ، LinkedIn ، پرتال خبری metarang.com و دانشگاه متاورس",
+  "features": "YouTube (ویدیوی معرفی قابلیت) ، دانشگاه متاورس ، Instagram ، LinkedIn و پرتال خبری metarang.com",
+  "algorithms": "دانشگاه متاورس (مقاله علمی) ، YouTube (تحلیل الگوریتم) ، Medium & Substack ، LinkedIn و پرتال متارنگ",
+  "articles": "دانشگاه متاورس (مقاله مرجع) ، YouTube ، Medium & Substack ، LinkedIn و پرتال متارنگ",
+  "executive-docs": "دانشگاه متاورس (سند معماری کلان) ، YouTube (ارائه مدیریتی) ، LinkedIn ، Medium & Substack و پرتال متارنگ",
+  "technologies": "دانشگاه متاورس (معماری فناوری) ، YouTube (معرفی پشته فنی) ، LinkedIn و Medium",
+  "tutorials-guides": "دانشگاه متاورس (درس‌نامه آموزشی) ، YouTube (ویدیوی آموزشی) ، Medium & Substack و LinkedIn",
+  "stability-bottlenecks": "دانشگاه متاورس ، YouTube ، LinkedIn & Medium (گزارش مهندسی مقیاس‌پذیری) و پرتال متارنگ",
+  "service-announcements": "LinkedIn ، پرتال رسمی metarang.com ، دانشگاه متاورس و YouTube",
+  "tasks": "LinkedIn (فراخوان جذب مشارکت‌کننده متن‌باز) ، دانشگاه متاورس و پرتال متارنگ",
+  "bugs": "گزارش شفافیت فنی در پرتال توسعه‌دهندگان و دانشگاه متاورس",
+});
+
+function resolveMediaLifecycleStage(payload = {}) {
+  const explicit = String(payload.lifecycle_stage || payload.lifecycleStage || "").trim().toUpperCase();
+  if (explicit === "COMPLETED" || explicit === "OPEN_TASK") {
+    return explicit;
+  }
+  const canonicalId = String(payload.canonical_id || payload.canonicalId || "").trim().toUpperCase();
+  const catSlug = String(payload.category_slug || payload.categorySlug || "").trim().toLowerCase();
+  const eventKind = String(payload.event_kind || payload.eventKind || "").trim().toUpperCase();
+  const badgePrefix = String(payload.badge_prefix || payload.badgePrefix || "").trim().toUpperCase();
+  const title = String(payload.title || payload.title_en || payload.title_fa || "");
+  const body = String(payload.body || "");
+  const finalXp = Number(payload.final_xp || payload.finalXp || 0);
+
+  if (
+    eventKind === "TASK_DELIVERY" ||
+    catSlug === "task-deliveries" ||
+    canonicalId.startsWith("DELIVERY:") ||
+    badgePrefix.includes("COMPLETED") ||
+    badgePrefix.includes("DELIVERY") ||
+    /\[(?:COMPLETED|TASK DELIVERY|تکمیل‌شده)\]/i.test(title) ||
+    /\*\*\[COMPLETED\b|\*\*\[COMPLETED\s*\/\s*تکمیل‌شده\]\*\*/i.test(body) ||
+    (Number.isFinite(finalXp) && finalXp > 0)
+  ) {
+    return "COMPLETED";
+  }
+  return "OPEN_TASK";
+}
+
+function buildRichMediaSyndicationCard(meta = {}, env = {}) {
+  const discNum = Number(meta.discussion_number || meta.discussionNumber || 0) || "";
+  const catSlug = String(meta.category_slug || meta.categorySlug || "news").trim();
+  const catName = String(meta.category_name || meta.categoryName || catSlug).trim();
+  const targetRepoSlug = String(meta.target_repo || meta.targetRepo || "metarang-media")
+    .replace(/^WORLD-OF-METARANG\//i, "")
+    .trim();
+  const canonicalId = String(meta.canonical_id || meta.canonicalId || `DISC-${discNum || "NEW"}`).trim();
+  const sheetRow = Number(meta.sheet_row || meta.sheetRow || 0);
+  const bodyText = String(meta.body || "");
+  const discTitle = cleanSnippet(meta.title || meta.title_fa || meta.title_en || canonicalId || "دیسکاشن رسمی متارنگ", 250);
+  const orgDiscUrl =
+    meta.discussion_url ||
+    (discNum
+      ? `https://github.com/orgs/WORLD-OF-METARANG/discussions/${discNum}`
+      : `https://github.com/${ALLOWED_ORG}/metarang-media/discussions`);
+  const timeFa = meta.time_fa || formatJalaliDateTime(new Date());
+
+  const centralSheetName = "WORLD-OF-METARANG — Task Hub V2 (Master Registry & Issues Queue)";
+  const centralTabName = "Discussions_Queue";
+  const rowCoordText =
+    sheetRow > 1
+      ? `سطر ${sheetRow} (کد رهگیری سلول A${sheetRow}: ${canonicalId})`
+      : `کد رهگیری ستون A: ${canonicalId} (همگام‌سازی خودکار ۱۰ دقیقه‌ای)`;
+  const readCellsText =
+    sheetRow > 1
+      ? `عنوان EN/FA در K${sheetRow} و L${sheetRow} | متن کامل انگلیسی در M${sheetRow} | متن کامل فارسی در N${sheetRow} | لینک مرجع کد در O${sheetRow}`
+      : `ستون‌های K و L (عناوین) | ستون M (متن کامل انگلیسی) | ستون N (متن کامل فارسی) | ستون O (لینک مرجع کد)`;
+  const writeCellsText =
+    sheetRow > 1
+      ? `لینکدین در P${sheetRow} | مدیوم/ساب‌استک در Q${sheetRow} | اینستاگرام در R${sheetRow} | پرتال سایت در S${sheetRow} | یوتیوب در T${sheetRow} | دانشگاه متاورس در U${sheetRow}`
+      : `ستون P (لینکدین) | ستون Q (مدیوم/ساب‌استک) | ستون R (اینستاگرام) | ستون S (پرتال سایت) | ستون T (یوتیوب) | ستون U (دانشگاه متاورس)`;
+
+  const priorityBadge = MEDIA_HIGH_PRIORITY_CATS.has(catSlug)
+    ? "🔥 ویژه (اقدام اولویت‌دار رسانه)"
+    : "📌 استاندارد (تقویم محتوایی)";
+  const recommendedChannels =
+    MEDIA_CHANNEL_GUIDES[catSlug] ||
+    "LinkedIn ، Medium / Substack ، Instagram ، پرتال metarang.com ، YouTube ، دانشگاه متاورس";
+  const safeCatTag = catSlug.replace(/[^a-zA-Z0-9]/g, "_");
+  const safeRepoTag = targetRepoSlug.replace(/[^a-zA-Z0-9]/g, "_");
+  const hashtags = `#MetaRang #WORLD_OF_METARANG #OpenSource #${safeCatTag} #${safeRepoTag}`;
+
+  const citizenMatch = bodyText.match(/HM-\d{7}/);
+  const citizenId = String(meta.citizen_id || meta.citizenId || (citizenMatch ? citizenMatch[0] : "")).trim();
+  const xpMatch = bodyText.match(/\+?([0-9][0-9,.]*)\s*XP/i);
+  const finalXpNum = Number(meta.final_xp || meta.finalXp || 0);
+  const xpDisplay =
+    Number.isFinite(finalXpNum) && finalXpNum > 0
+      ? `${finalXpNum} XP`
+      : xpMatch
+        ? `${xpMatch[1]} XP`
+        : "";
+  const wordsMatch = bodyText.match(/Total Analytical Depth:\*\*\s*`?(\d+)`?\s*(?:pure prose )?words/i);
+  const totalWords = Number(meta.total_prose_words || meta.totalProseWords || (wordsMatch ? wordsMatch[1] : 0));
+
+  const slaStatusRaw = String(meta.sla_status || meta.slaStatus || "").toUpperCase();
+  const slaOnTime = slaStatusRaw === "ON_TIME" || /ON[-_ ]TIME|بدون تأخیر/i.test(bodyText);
+  const slaDelayed = slaStatusRaw === "DELAYED" || /DELAYED|با تأخیر/i.test(bodyText);
+  const slaLabel =
+    meta.sla_label_fa ||
+    (slaOnTime
+      ? "✅ بدون تأخیر (On-Time SLA)"
+      : slaDelayed
+        ? "⚠️ با تأخیر (Delayed)"
+        : "📋 ثبت استاندارد در دفترکل");
+
+  let faExcerpt = "";
+  if (meta.summary_fa_excerpt) {
+    faExcerpt = cleanSnippet(String(meta.summary_fa_excerpt).replace(/[*_`]/g, ""), 360);
+  } else if (bodyText) {
+    const faSecMatch = bodyText.match(/###\s*۱\.[^\n]*\n+([^\n#]+)/);
+    if (faSecMatch && faSecMatch[1]) {
+      faExcerpt = cleanSnippet(faSecMatch[1].replace(/[*_`]/g, ""), 360);
+    }
+  }
+
+  const briefLines = [
+    `📣🎬 بسته خبری آماده بازنشر در رسانه‌ها | دیسکاشن #${discNum || "NEW"}`,
+    `━━━━━━━━━━━━━━━━━━━━`,
+    `📂 دسته‌بندی: ${catName} (${catSlug}) | ⚡ اولویت: ${priorityBadge}`,
+    `📌 عنوان: ${discTitle}`,
+  ];
+  if (Number.isFinite(totalWords) && totalWords > 0) {
+    const readM = Math.max(4, Math.round(totalWords / 190));
+    briefLines.push(`📖 عمق محتوای دوزبانه: ${totalWords} کلمه تحلیلی (~${readM} دقیقه مطالعه کامل)`);
+  }
+  if (citizenId || xpDisplay) {
+    briefLines.push(
+      `👨‍💻 متخصص: ${citizenId || "تیم توسعه متارنگ"} | 🏆 امتیاز: ${xpDisplay || "ثبت در دفترکل"}`,
+      `⏱ وضعیت تحویل: ${slaLabel}`
+    );
+  }
+  briefLines.push(
+    `━━━━━━━━━━━━━━━━━━━━`,
+    `📊 موقعیت دقیق برداشت و ثبت در گوگل شیت مرکزی:`,
+    `🗂 نام شیت: ${centralSheetName}`,
+    `📑 نام تب (کاربرگ): ${centralTabName}`,
+    `📍 شماره سطر: ${rowCoordText}`,
+    `📥 سلول‌های برداشت محتوا: ${readCellsText}`,
+    `📤 سلول‌های ثبت لینک بازنشر: ${writeCellsText}`
+  );
+  if (env && env.CENTRAL_SHEET_URL) {
+    briefLines.push(`🔗 دسترسی به شیت مرکزی: ${env.CENTRAL_SHEET_URL}`);
+  }
+  briefLines.push(`━━━━━━━━━━━━━━━━━━━━`);
+  if (faExcerpt) {
+    briefLines.push(`📝 چکیده واقعه برای تیم محتوا:`, faExcerpt, ``);
+  }
+  briefLines.push(
+    `📡 کانال‌های پیشنهادی بازنشر: ${recommendedChannels}`,
+    `🏷 هشتگ‌های پیشنهادی: ${hashtags}`,
+    `🕒 زمان مخابره: ${timeFa}`,
+    `🔗 لینک مستقیم دیسکاشن در صفحه اصلی سازمان (FA/EN + JSON-LD):`,
+    orgDiscUrl
+  );
+
+  return {
+    text: briefLines.join("\n"),
+    discNum: discNum || null,
+    discTitle,
+    catSlug,
+    targetRepoSlug,
+    canonicalId,
+    sheetRow,
+    orgDiscUrl,
+    timeFa,
+    faExcerpt,
+  };
+}
+
+async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options = {}) {
+  const discNum = Number(payload.discussion_number || payload.discussionNumber || 0) || 0;
+  const catSlug = String(payload.category_slug || payload.categorySlug || "news").trim();
+  if (["active-media-status", "specialist-rankings"].includes(catSlug)) {
+    return { ok: true, deduplicated: false, skipped: true, sent: 0, discussion_number: discNum || null };
+  }
+
+  let canonicalId = String(payload.canonical_id || payload.canonicalId || "").trim();
+  let sheetRow = Number(payload.sheet_row || payload.sheetRow || 0);
+  const broadcastStamp = String(payload.broadcast_stamp || payload.broadcastStamp || "").trim();
+  const lifecycleStage = resolveMediaLifecycleStage(payload);
+  const fallbackCanonicalId = canonicalId || (discNum ? `DISC-${discNum}` : "");
+
+  // Shared canonical lock keys across RPC, HTTP /api/media-package, and GitHub discussion webhooks
+  const stampLockKey = broadcastStamp && discNum ? `media_brief_sent:${discNum}:${broadcastStamp}` : "";
+  const pkgLockKey = discNum ? `media_pkg_sent:${discNum}:${lifecycleStage}` : "";
+  const canonicalLockKey = canonicalId ? `media_canonical_sent:${canonicalId}:${lifecycleStage}` : "";
+  const lockKeysToCheck = stampLockKey
+    ? [stampLockKey]
+    : [pkgLockKey, canonicalLockKey].filter(Boolean);
+  const lockKeysToPersist = [...new Set([stampLockKey, pkgLockKey, canonicalLockKey].filter(Boolean))];
+
+  const lockMap = getMediaDedupLockMap(env);
+  const nowMs = Date.now();
+  for (const [k, exp] of lockMap.entries()) {
+    if (exp <= nowMs) lockMap.delete(k);
+  }
+
+  // 1. Synchronous isolate-memory lock check (blocks sub-second RPC vs webhook race)
+  for (const lk of lockKeysToCheck) {
+    if (lockMap.has(lk)) {
+      return {
+        ok: true,
+        deduplicated: true,
+        sent: 0,
+        discussion_number: discNum || null,
+        canonical_id: fallbackCanonicalId || null,
+        lifecycle_stage: lifecycleStage,
+        lock_key: lk,
+      };
+    }
+  }
+
+  // 2. Reserve isolate-memory locks IMMEDIATELY before any await to prevent concurrent interleaving
+  const lockExp = nowMs + MEDIA_PKG_IDEMPOTENCY_TTL_SEC * 1000;
+  for (const lk of lockKeysToPersist) {
+    lockMap.set(lk, lockExp);
+  }
+
+  const releaseLocks = async (safeKvInstance) => {
+    for (const lk of lockKeysToPersist) {
+      lockMap.delete(lk);
+      if (safeKvInstance && env && env.REPO_REGISTRY_KV) {
+        await safeKvInstance.delete(lk);
+      }
+    }
+  };
+
+  // 3. Cross-isolate SafeKV lock check
+  const safeKv = createSafeKV(env);
+  if (env && env.REPO_REGISTRY_KV) {
+    for (const lk of lockKeysToCheck) {
+      const existing = await safeKv.get(lk);
+      if (existing === "1") {
+        return {
+          ok: true,
+          deduplicated: true,
+          sent: 0,
+          discussion_number: discNum || null,
+          canonical_id: fallbackCanonicalId || null,
+          lifecycle_stage: lifecycleStage,
+          lock_key: lk,
+        };
+      }
+    }
+    // Persist canonical stage locks BEFORE Bale HTTP send so concurrent isolates also see the lock
+    for (const lk of lockKeysToPersist) {
+      await safeKv.put(lk, "1", { expirationTtl: MEDIA_PKG_IDEMPOTENCY_TTL_SEC });
+    }
+    // Maintain backward-compatible diagnostic mirror key without blocking OPEN_TASK -> COMPLETED upgrades
+    if (discNum) {
+      await safeKv.put(`media_brief_created:${discNum}`, "1", { expirationTtl: MEDIA_PKG_IDEMPOTENCY_TTL_SEC });
+    }
+  }
+
+  // 4. Optional queue lookup if sheetRow wasn't supplied in payload/body
+  if (!sheetRow && (discNum || canonicalId)) {
+    try {
+      const qResp = await fetch("https://raw.githubusercontent.com/WORLD-OF-METARANG/task-hub/main/ledger/discussions-publication-queue.json");
+      if (qResp.ok) {
+        const qJson = await qResp.json();
+        const qItems = Array.isArray(qJson.items) ? qJson.items : [];
+        const idx = qItems.findIndex(
+          (it) =>
+            (discNum && Number(it.discussionNumber) === Number(discNum)) ||
+            (canonicalId && it.canonicalId === canonicalId)
+        );
+        if (idx >= 0) {
+          sheetRow = Number(qItems[idx].sheetRow || idx + 2);
+          if (!canonicalId && qItems[idx].canonicalId) {
+            canonicalId = qItems[idx].canonicalId;
+            const resolvedCanKey = `media_canonical_sent:${canonicalId}:${lifecycleStage}`;
+            lockMap.set(resolvedCanKey, lockExp);
+            if (env && env.REPO_REGISTRY_KV) {
+              await safeKv.put(resolvedCanKey, "1", { expirationTtl: MEDIA_PKG_IDEMPOTENCY_TTL_SEC });
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  const resolvedCanonicalId = canonicalId || fallbackCanonicalId || `DISC-${discNum || "NEW"}`;
+  const mediaCfg = await resolveRepoConfig("metarang-media", env);
+  const mediaChatId = String(payload.chat_id_override || mediaCfg.team_chat_id || "4320166284").trim();
+  const timeFa = options.timeFa || formatJalaliDateTime(new Date());
+
+  const card = buildRichMediaSyndicationCard(
+    {
+      ...payload,
+      discussion_number: discNum,
+      canonical_id: resolvedCanonicalId,
+      sheet_row: sheetRow,
+      time_fa: timeFa,
+    },
+    env
+  );
+
+  const deliveryId =
+    options.deliveryId ||
+    `${options.transport || "rpc"}-media-${resolvedCanonicalId}-${lifecycleStage}`;
+
+  const sendRes = await sendWithThreeBotPool(mediaChatId, card.text, env, {
+    repoName: "metarang-media",
+    eventType: "discussion",
+    deliveryId,
+    discNumber: discNum || null,
+  });
+
+  if (!sendRes || !sendRes.ok) {
+    // Release locks on genuine delivery failure so the next cron retry succeeds
+    await releaseLocks(safeKv);
+    return {
+      ok: false,
+      deduplicated: false,
+      sent: 0,
+      error: "BALE_MEDIA_DELIVERY_FAILED",
+      chat_id: mediaChatId,
+      discussion_number: discNum || null,
+      canonical_id: resolvedCanonicalId,
+      lifecycle_stage: lifecycleStage,
+    };
+  }
+
+  if (!sendRes.deduplicated) {
+    await dispatchToSubscribedGroups(
+      {
+        event_category: "media_packages",
+        event_badge_fa: "📣 بسته خبری و رسانه",
+        repo: card.targetRepoSlug,
+        repo_full_name: `${ALLOWED_ORG}/${card.targetRepoSlug}`,
+        project_title_fa: mediaCfg.project_title_fa || card.targetRepoSlug,
+        number: discNum || null,
+        title: card.discTitle,
+        title_fa_translation: "",
+        author: payload.specialist_github || "metarang-media",
+        timestamp: timeFa,
+        repo_link: card.orgDiscUrl,
+        labels: card.catSlug,
+        assignees_reviewers: "",
+        diff_stats: "",
+        xp_tier: payload.final_xp ? `+${payload.final_xp} XP` : "",
+        description_excerpt: card.faExcerpt || cleanSnippet(payload.body || "", 320),
+        delivery_id: deliveryId,
+      },
+      env,
+      sendWithThreeBotPool,
+      { alreadyNotifiedChatIds: [mediaChatId] }
+    );
+  }
+
+  return {
+    ok: true,
+    deduplicated: Boolean(sendRes.deduplicated),
+    sent: sendRes.deduplicated ? 0 : 1,
+    chat_id: mediaChatId,
+    discussion_number: discNum || null,
+    canonical_id: resolvedCanonicalId,
+    lifecycle_stage: lifecycleStage,
+    sheet_row: sheetRow || null,
+  };
+}
+
+async function handleMediaPackageWebhook(request, env) {
+  const signatureHeader = request.headers.get("X-MetaRang-Signature-256") || "";
+  const rawBody = await request.text();
+
+  if (signatureHeader) {
+    const hmacSecret = String(
+      (env && (env.XP_AWARD_HMAC_SECRET || env.XP_NOTIFY_HMAC_SECRET || env.GITHUB_WEBHOOK_SECRET)) || ""
+    ).trim();
+    if (!hmacSecret) {
+      return jsonResponse({ ok: false, error: "MEDIA_HMAC_SECRET_NOT_CONFIGURED" }, 503);
+    }
+    const timestampHeader = (request.headers.get("X-MetaRang-Timestamp") || "").trim();
+    let signingInput = rawBody;
+    if (timestampHeader) {
+      const tsSec = Number(timestampHeader);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > XP_AWARD_TIMESTAMP_SKEW_SEC) {
+        return jsonResponse({ ok: false, error: "INVALID_OR_EXPIRED_TIMESTAMP" }, 401);
+      }
+      signingInput = `${timestampHeader}.${rawBody}`;
+    }
+    const valid = await verifyGitHubSignature(signingInput, signatureHeader, hmacSecret);
+    if (!valid) {
+      return jsonResponse({ ok: false, error: "INVALID_HMAC_SIGNATURE" }, 401);
+    }
+  } else {
+    const adminAuth = await isAuthorizedAdminRequest(request, env);
+    if (!adminAuth.ok) {
+      return jsonResponse({ ok: false, error: adminAuth.error }, adminAuth.status);
+    }
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return jsonResponse({ ok: false, error: "INVALID_JSON_PAYLOAD" }, 400);
+  }
+
+  const deliveryIdHeader = (request.headers.get("X-MetaRang-Delivery-Id") || "").trim();
+  const result = await dispatchAuthoritativeMediaPackage(payload, env, {
+    transport: "http",
+    deliveryId: deliveryIdHeader || undefined,
+  });
+  return jsonResponse(result, result.ok ? 200 : 502);
 }
 
 function firstLine(str) {
@@ -3210,82 +3570,7 @@ export class BaleRouterRPC extends WorkerEntrypoint {
   }
 
   async notifyMediaPackage(payload = {}) {
-    const discNum = Number(payload.discussion_number || payload.discussionNumber || 0) || "";
-    const targetRepo = String(payload.target_repo || payload.targetRepo || "metarang-media").replace(/^WORLD-OF-METARANG\//i, "").trim();
-    const catSlug = String(payload.category_slug || payload.categorySlug || "news").trim();
-    const canonicalId = String(payload.canonical_id || payload.canonicalId || `DISC-${discNum}`).trim();
-    const sheetRow = Number(payload.sheet_row || payload.sheetRow || 0);
-    const title = cleanSnippet(payload.title || payload.title_fa || payload.title_en || canonicalId, 240);
-    const orgDiscUrl = payload.discussion_url || (discNum ? `https://github.com/orgs/WORLD-OF-METARANG/discussions/${discNum}` : `https://github.com/${ALLOWED_ORG}/metarang-media/discussions`);
-    const timeFa = formatJalaliDateTime(new Date());
-
-    const safeKv = createSafeKV(this.env);
-    const dedupKey = discNum ? `media_brief_created:${discNum}` : `media_brief_rpc:${canonicalId}`;
-    if (this.env && this.env.REPO_REGISTRY_KV && !payload.force_retry) {
-      const existing = await safeKv.get(dedupKey);
-      if (existing === "1") {
-        return { ok: true, deduplicated: true, discussion_number: discNum || null, canonical_id: canonicalId };
-      }
-    }
-
-    const mediaCfg = await resolveRepoConfig("metarang-media", this.env);
-    const mediaChatId = mediaCfg.team_chat_id || "4320166284";
-    const lines = [
-      `📣🎬 بسته خبری آماده بازنشر در رسانه‌ها | دیسکاشن #${discNum || "NEW"}`,
-      `━━━━━━━━━━━━━━━━━━━━`,
-      `📂 دسته‌بندی: ${catSlug} | 📦 مخزن: WORLD-OF-METARANG/${targetRepo}`,
-      `📌 عنوان: ${title}`,
-      ...(sheetRow > 1 ? [`📍 سطر شیت مرکزی (Discussions_Queue): سطر ${sheetRow} (کد ${canonicalId})`] : [`🆔 کد رهگیری: ${canonicalId}`]),
-      ...(payload.summary_fa_excerpt ? [`📝 چکیده:`, cleanSnippet(payload.summary_fa_excerpt, 360)] : []),
-      `🕒 زمان مخابره: ${timeFa}`,
-      `🔗 لینک دیسکاشن رسمی سازمان: ${orgDiscUrl}`,
-    ];
-    const sendRes = await sendWithThreeBotPool(mediaChatId, lines.join("\n"), this.env, {
-      repoName: "metarang-media",
-      eventType: "discussion",
-      deliveryId: `rpc-media-${canonicalId}`,
-      discNumber: discNum || null,
-    });
-    if (!sendRes || !sendRes.ok) {
-      return {
-        ok: false,
-        error: "BALE_MEDIA_DELIVERY_FAILED",
-        chat_id: mediaChatId,
-        discussion_number: discNum || null,
-        canonical_id: canonicalId,
-      };
-    }
-
-    if (this.env && this.env.REPO_REGISTRY_KV) {
-      await safeKv.put(dedupKey, "1", { expirationTtl: 604800 });
-    }
-
-    await dispatchToSubscribedGroups(
-      {
-        event_category: "media_packages",
-        event_badge_fa: "📣 بسته خبری و رسانه",
-        repo: targetRepo,
-        repo_full_name: `${ALLOWED_ORG}/${targetRepo}`,
-        project_title_fa: mediaCfg.project_title_fa || targetRepo,
-        number: discNum || null,
-        title,
-        title_fa_translation: "",
-        author: payload.specialist_github || "metarang-media",
-        timestamp: timeFa,
-        repo_link: orgDiscUrl,
-        labels: catSlug,
-        assignees_reviewers: "",
-        diff_stats: "",
-        xp_tier: payload.final_xp ? `+${payload.final_xp} XP` : "",
-        description_excerpt: payload.summary_fa_excerpt || "",
-        delivery_id: `rpc-media-${canonicalId}`,
-      },
-      this.env,
-      sendWithThreeBotPool,
-      { alreadyNotifiedChatIds: [mediaChatId] }
-    );
-
-    return { ok: true, deduplicated: false, chat_id: mediaChatId, discussion_number: discNum || null, canonical_id: canonicalId };
+    return dispatchAuthoritativeMediaPackage(payload, this.env, { transport: "rpc" });
   }
 }
 
@@ -3368,6 +3653,10 @@ export {
   resolveRepoConfig,
   translateTitle,
   cleanSnippet,
+  formatCleanRepoEntityRefs,
+  resolveMediaLifecycleStage,
+  buildRichMediaSyndicationCard,
+  dispatchAuthoritativeMediaPackage,
   verifyGitHubSignature,
   computeHmacSha256Hex,
   formatXpAwardCard,
