@@ -13,7 +13,7 @@ const REQUIRED_40_REPOS = [
   "contracts-citizen-levels", "contracts-sovereign-assets", "core-algorithms",
   "core-microservices", "dao-governance", "defi-uniswap-liquidity",
   "executive-specs", "faqhub-api", "faqhub-web", "geo-maps",
-  "github-bale-router", "i18n-engine", "map-api", "map-web", "metarang-media",
+  "github-bale-router", "i18n-engine", "map-api", "map-web", "metarang-media", "multiverse-foundation",
   "repo-topology", "security-http3-api", "shared-contracts", "shared-sdk",
   "shop-3d-api", "shop-3d-web", "sso-core", "sso-web", "task-hub",
   "token-psc", "token-psd", "ui-ux", "web-nextjs", "world-3d-client",
@@ -1842,3 +1842,15 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
 });
 
 
+
+describe("REPO-041 multiverse-foundation Bale routing", () => {
+  it("kv-seed.json registers repo:multiverse-foundation on AI/MCP channel 5436258085", async () => {
+  const fs = await import("node:fs");
+  const seed = JSON.parse(fs.readFileSync(new URL("../kv-seed.json", import.meta.url), "utf8"));
+  const cfg = seed["repo:multiverse-foundation"];
+  assert.ok(cfg, "repo:multiverse-foundation missing from kv-seed.json");
+  assert.equal(cfg.team_chat_id, "5436258085");
+  assert.equal(cfg.enable_translation, true);
+    assert.match(cfg.project_title_en, /Multiverse Foundation/i);
+  });
+});
