@@ -153,6 +153,15 @@ import {
   SCIENCE_BRANCH_CATALOG,
   MAX_SUBSCRIPTIONS_PER_GROUP,
 } from "./src/dynamic-bot-ui.js";
+import {
+  AUDIT_ENGINE_BLOB_BASE,
+  CANONICAL_DOSSIER_CATEGORY_BY_REPO,
+  resolveCanonicalDossierUrl,
+  buildSourcePermalink,
+  extractSourcePermalinksFromAnchor,
+  extractForensicReferencesFromIssue,
+  enrichForensicLinksInText,
+} from "./src/forensic-links.js";
 
 function getXpIdempotencyLockMap(envObj) {
   if (!isMockTestEnv(envObj)) {
@@ -760,7 +769,9 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
       (action === "labeled" && addedLabelIsSecurity && Math.abs(updatedMs - createdMs) > 5000);
 
     if (routeToCentralSecurity) {
-      const secBodyPreview = cleanSnippet(issueBody, 1500) || "جزئیات در لینک گیت‌هاب درج شده است.";
+      const forensicRefs = extractForensicReferencesFromIssue(issueBody, repoName);
+      const secBodyPreview =
+        cleanSnippet(issueBody, 1500, { repoSlug: repoName }) || "جزئیات در لینک گیت‌هاب درج شده است.";
       const secLines = [
         `🚨🛡 هشدار امنیتی و آسیب‌پذیری | ${projectName} 🛡🚨`,
         `━━━━━━━━━━━━━━━━━━━━`,
@@ -778,7 +789,15 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
         `🕒 زمان ثبت: ${timeFa}`,
         `🏷 برچسب‌ها: ${rawLabels}`,
         `👨‍💻 مسئول رسیدگی: ${assignees}`,
-        `🏁 مایل‌استون: ${milestone}`,
+        `🏁 مایل‌استون: ${milestone}`
+      );
+      if (forensicRefs.dossierUrl) {
+        secLines.push(`📂 پرونده جرم‌شناسی (Forensic Dossier): ${forensicRefs.dossierUrl}`);
+      }
+      if (forensicRefs.sourcePermalinks.length > 0) {
+        secLines.push(`📍 لینک مستقیم کد (Source Anchor): ${forensicRefs.sourcePermalinks[0].url}`);
+      }
+      secLines.push(
         ``,
         `📝 شرح آسیب‌پذیری و جزئیات فنی:`,
         secBodyPreview,
@@ -1365,7 +1384,7 @@ function buildDynamicEventFromGitHub({
       assignees_reviewers: assignees,
       diff_stats: "",
       xp_tier: "",
-      description_excerpt: cleanSnippet(issue.body || "", 320),
+      description_excerpt: cleanSnippet(issue.body || "", 320, { repoSlug: repoName }),
       delivery_id: deliveryId,
     };
   }
@@ -2941,12 +2960,22 @@ function formatCleanRepoEntityRefs(str, defaultKind = "PR") {
     );
 }
 
-function cleanSnippet(str, maxLen = 500) {
+function cleanSnippet(str, maxLen = 500, options = {}) {
   if (!str) return "";
-  let cleaned = formatCleanRepoEntityRefs(String(str))
+  const repoSlug = options && typeof options === "object" ? String(options.repoSlug || "") : "";
+  const enriched = enrichForensicLinksInText(String(str), repoSlug);
+  const protectedUrls = [];
+  const withPlaceholders = formatCleanRepoEntityRefs(enriched)
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/```[\s\S]*?```/g, "[کد]")
+    .replace(/https?:\/\/[^\s)<>]+/g, (url) => {
+      const token = `__METARANG_URL_${protectedUrls.length}__`;
+      protectedUrls.push(url);
+      return token;
+    });
+  let cleaned = withPlaceholders
     .replace(/[#*`>]/g, "")
+    .replace(/__METARANG_URL_(\d+)__/g, (_m, idx) => protectedUrls[Number(idx)] || "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   if (cleaned.length > maxLen) {
@@ -3577,7 +3606,9 @@ export class BaleRouterRPC extends WorkerEntrypoint {
 const GOVERNANCE_COUNCIL_LABEL_FA = "🤖 شورای داوری حاکمیتی (5 داور کنترل‌پلین)";
 
 function extractVetoArbitersFromBody(text = "") {
-  const matches = [...String(text || "").matchAll(/arbiter:[a-z0-9-]+/gi)].map((m) => m[0].toLowerCase());
+  const matches = [...String(text || "").matchAll(/arbiter:[a-z0-9._-]+(?::[a-z0-9._-]+)*/gi)].map((m) =>
+    m[0].toLowerCase()
+  );
   return [...new Set(matches)];
 }
 
@@ -3590,12 +3621,13 @@ function formatPrReviewersLine(pr = {}, arbitrationSummary = null) {
   const verdictRaw = String(arbitrationSummary?.verdict || "").toUpperCase();
   const approvedCount = Number(arbitrationSummary?.approved_count ?? (verdictRaw === "APPROVE" ? 5 : 0));
   const vetoCount = Number(arbitrationSummary?.veto_count ?? (verdictRaw === "VETO" ? 1 : 0));
+  const totalArbiters = Math.max(5, approvedCount + vetoCount);
 
   let councilBadge = "⏳ در انتظار رأی 5/5";
   if (verdictRaw === "VETO" || labels.includes("arbitration:veto")) {
-    councilBadge = `⛔ وتو حاکمیتی (VETO ${vetoCount || 1}/5)`;
+    councilBadge = `⛔ وتو حاکمیتی (VETO ${vetoCount || 1}/${totalArbiters})`;
   } else if (verdictRaw === "APPROVE" || labels.includes("arbitration:approved")) {
-    councilBadge = `✅ تأیید اجماع (${approvedCount || 5}/5)`;
+    councilBadge = `✅ تأیید اجماع (${approvedCount || 5}/${totalArbiters})`;
   } else if (pr.merged) {
     councilBadge = "✅ تأیید اجماع (5/5)";
   }
@@ -3619,8 +3651,9 @@ function formatArbitrationVetoCard(payload = {}) {
     : ["arbiter:governance-council"];
   const vetoCount = Number(payload.veto_count ?? vetoArbiters.length);
   const approvedCount = Number(payload.approved_count ?? Math.max(0, 5 - vetoCount));
+  const totalArbiters = Math.max(5, approvedCount + vetoCount);
   const reasons = (Array.isArray(payload.reasons) ? payload.reasons : [])
-    .map((r) => cleanSnippet(String(r || ""), 280))
+    .map((r) => cleanSnippet(String(r || ""), 280, { repoSlug }))
     .filter(Boolean);
   const timeFa = payload.time_fa || formatJalaliDateTime(new Date());
 
@@ -3628,7 +3661,7 @@ function formatArbitrationVetoCard(payload = {}) {
     `⛔ هشدار وتو شورای داوری حاکمیتی (VETO) | ${projectTitle}`,
     `━━━━━━━━━━━━━━━━━━━━`,
     `⚖️ چک حاکمیتی: governance-arbitration-quorum`,
-    `📊 نتیجه رأی‌گیری: ${approvedCount}/5 تأیید | ${vetoCount}/5 وتو (مرج مسدود شد)`,
+    `📊 نتیجه رأی‌گیری: ${approvedCount}/${totalArbiters} تأیید | ${vetoCount}/${totalArbiters} وتو (مرج مسدود شد)`,
     `📦 مخزن: WORLD-OF-METARANG/${repoSlug}`,
     `🔢 پول‌ریکوئست: #${prNum} — ${prTitle}`,
     `👤 توسعه‌دهنده: ${prAuthor}`,
@@ -3654,6 +3687,13 @@ export {
   translateTitle,
   cleanSnippet,
   formatCleanRepoEntityRefs,
+  AUDIT_ENGINE_BLOB_BASE,
+  CANONICAL_DOSSIER_CATEGORY_BY_REPO,
+  resolveCanonicalDossierUrl,
+  buildSourcePermalink,
+  extractSourcePermalinksFromAnchor,
+  extractForensicReferencesFromIssue,
+  enrichForensicLinksInText,
   resolveMediaLifecycleStage,
   buildRichMediaSyndicationCard,
   dispatchAuthoritativeMediaPackage,
