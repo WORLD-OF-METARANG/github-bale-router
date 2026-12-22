@@ -285,6 +285,8 @@ import {
   buildMediaRingKey,
   buildWorkflowRunRingKey,
   buildVetoRingKey,
+  isAutomatedBotBranch,
+  isDependabotTh04LockfileQueueVeto,
   readGlobalAlertRing,
   isKeyInGlobalAlertRing,
   recordKeyInGlobalAlertRing,
@@ -1123,6 +1125,20 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     const cr = payload.check_run || {};
     const linkedPr = Array.isArray(cr.pull_requests) && cr.pull_requests.length ? cr.pull_requests[0] : {};
     const prNumber = linkedPr.number || 0;
+    const summaryText = String(cr.output?.summary || cr.output?.title || "");
+    const parsedVeto = parseArbitrationVetoSummary(summaryText, cr.output?.title || "");
+    if (
+      isDependabotTh04LockfileQueueVeto({
+        prAuthor: payload.sender?.login || "",
+        prHeadRef: linkedPr?.head?.ref || cr.check_suite?.head_branch || "",
+        prTitle: cr.output?.title || "",
+        summaryText,
+        vetoArbiters: parsedVeto.veto_arbiters,
+      })
+    ) {
+      return;
+    }
+
     const vetoRingKey = buildVetoRingKey(repoName, prNumber, cr.head_sha || cr.id || "latest");
     if (vetoRingKey) {
       const cachedHit = await ephemeralCacheGet(`ring:${vetoRingKey}`, env);
@@ -1135,8 +1151,6 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
       await recordKeyInGlobalAlertRing(vetoRingKey, env);
     }
 
-    const summaryText = String(cr.output?.summary || cr.output?.title || "");
-    const parsedVeto = parseArbitrationVetoSummary(summaryText, cr.output?.title || "");
     const vetoCard = formatArbitrationVetoCard({
       repo_slug: repoName,
       project_title_fa: projectName,
@@ -1329,7 +1343,11 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
       repoName,
       wf.id || 0,
       wf.run_attempt || 1,
-      wf.conclusion || "failure"
+      wf.conclusion || "failure",
+      {
+        headBranch: wf.head_branch || "",
+        headSha: wf.head_sha || "",
+      }
     );
     if (wfRingKey) {
       const cachedHit = await ephemeralCacheGet(`ring:${wfRingKey}`, env);
@@ -4161,6 +4179,27 @@ export class BaleRouterRPC extends WorkerEntrypoint {
     const chatId = cfg.team_chat_id || this.env.FALLBACK_DEV_CHAT_ID;
     const verdict = String(payload.verdict || "VETO").toUpperCase();
     const prNumber = payload.pr_number || 0;
+    if (
+      verdict === "VETO" &&
+      isDependabotTh04LockfileQueueVeto({
+        prAuthor: payload.pr_author || "",
+        prHeadRef: payload.pr_head_ref || payload.head_ref || "",
+        prTitle: payload.pr_title || "",
+        summaryText: payload.summary || "",
+        reasons: payload.reasons || [],
+        vetoArbiters: payload.veto_arbiters || [],
+        leaseHolderAuthor: payload.lease_holder_author || payload.queued_behind_author || "",
+      })
+    ) {
+      return {
+        ok: true,
+        suppressed: true,
+        reason: "dependabot_th04_lockfile_queue",
+        verdict,
+        repo: cleanRepo,
+        chat_id: chatId,
+      };
+    }
     const vetoMarker = payload.head_sha || payload.check_run_id || payload.delivery_id || "";
     const vetoRingKey = verdict === "VETO" && vetoMarker ? buildVetoRingKey(cleanRepo, prNumber, vetoMarker) : "";
     if (vetoRingKey) {
@@ -4343,6 +4382,8 @@ export {
   buildMediaRingKey,
   buildWorkflowRunRingKey,
   buildVetoRingKey,
+  isAutomatedBotBranch,
+  isDependabotTh04LockfileQueueVeto,
   readGlobalAlertRing,
   isKeyInGlobalAlertRing,
   recordKeyInGlobalAlertRing,

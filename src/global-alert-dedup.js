@@ -27,12 +27,87 @@ export function buildMediaRingKey(discussionNum, lifecycleStage, canonicalId = "
   return cleanCid ? `media:${cleanCid}:${stage}` : "";
 }
 
-export function buildWorkflowRunRingKey(repoName, runId, runAttempt = 1, conclusion = "failure") {
+const AUTOMATED_BOT_BRANCH_RE = /^(?:dependabot\/|renovate\/|chore\/auto-)/i;
+const DEPENDABOT_LOCKFILE_MANIFEST_RE =
+  /(?:package-lock\.json|package\.json|yarn\.lock|pnpm-lock\.yaml|npm-shrinkwrap\.json|go\.sum|go\.mod|composer\.lock|composer\.json|requirements[-_.a-z0-9]*\.txt|pyproject\.toml|poetry\.lock|cargo\.lock|cargo\.toml|gemfile\.lock|uv\.lock|foundry\.toml|remappings\.txt|\.gitmodules)/i;
+const NON_TH04_BLOCKING_VETO_RE =
+  /\b(?:SEC-[A-Z0-9-]+|CI-05|AUD-\d+|CG-[A-Z0-9-]+|TH-0[1235]|AE-[A-Z0-9-]+|AUTH-[A-Z0-9-]+)\b/i;
+
+export function isAutomatedBotBranch(branch = "") {
+  return AUTOMATED_BOT_BRANCH_RE.test(String(branch || "").trim());
+}
+
+export function isDependabotTh04LockfileQueueVeto({
+  prAuthor = "",
+  prHeadRef = "",
+  prTitle = "",
+  summaryText = "",
+  reasons = [],
+  vetoArbiters = [],
+  leaseHolderAuthor = "",
+} = {}) {
+  const authorLower = String(prAuthor || "").trim().toLowerCase();
+  const headLower = String(prHeadRef || "").trim().toLowerCase();
+  const combinedReasons = [
+    String(summaryText || ""),
+    String(prTitle || ""),
+    ...(Array.isArray(reasons) ? reasons.map((r) => String(r || "")) : []),
+  ].join("\n");
+
+  const isDepPr =
+    authorLower === "dependabot[bot]" ||
+    authorLower === "dependabot" ||
+    authorLower === "app/dependabot" ||
+    headLower.startsWith("dependabot/") ||
+    /\bMR-MAINT-DEPS-/i.test(combinedReasons) ||
+    /\bdependabot\[bot\]/i.test(combinedReasons);
+  if (!isDepPr) return false;
+
+  if (!/\bTH-04-QUEUED\b/i.test(combinedReasons)) return false;
+  if (NON_TH04_BLOCKING_VETO_RE.test(combinedReasons)) return false;
+
+  const normalizedArbiters = (Array.isArray(vetoArbiters) ? vetoArbiters : [])
+    .map((a) => String(a || "").trim().toLowerCase())
+    .filter(Boolean);
+  if (
+    normalizedArbiters.length > 0 &&
+    normalizedArbiters.some((a) => a !== "arbiter:task-hub" && a !== "arbiter:governance-council")
+  ) {
+    return false;
+  }
+
+  const holderLower = String(leaseHolderAuthor || "").trim().toLowerCase();
+  if (
+    holderLower &&
+    holderLower !== "dependabot[bot]" &&
+    holderLower !== "dependabot" &&
+    holderLower !== "app/dependabot"
+  ) {
+    return false;
+  }
+
+  return DEPENDABOT_LOCKFILE_MANIFEST_RE.test(combinedReasons);
+}
+
+export function buildWorkflowRunRingKey(
+  repoName,
+  runId,
+  runAttempt = 1,
+  conclusion = "failure",
+  options = {}
+) {
   const cleanRepo = String(repoName || "").replace(/^WORLD-OF-METARANG\//i, "").trim().toLowerCase();
+  const concl = String(conclusion || "failure").trim().toLowerCase();
+  const headBranch = String(options?.headBranch || options?.head_branch || "").trim();
+  const headSha = String(options?.headSha || options?.head_sha || "").trim().toLowerCase();
+
+  if (cleanRepo && headBranch && headSha && isAutomatedBotBranch(headBranch)) {
+    return `wfbot:${cleanRepo}:${headBranch.toLowerCase()}:${headSha.slice(0, 40)}:${concl}`;
+  }
+
   const cleanRunId = String(runId || "").trim();
   if (!cleanRepo || !cleanRunId || cleanRunId === "0") return "";
   const attempt = Math.max(1, Number(runAttempt || 1) || 1);
-  const concl = String(conclusion || "failure").trim().toLowerCase();
   return `wf:${cleanRepo}:${cleanRunId}:${attempt}:${concl}`;
 }
 
