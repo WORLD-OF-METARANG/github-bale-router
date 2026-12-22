@@ -111,7 +111,7 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
         `Invalid team_chat_id for repo:${repo}`
       );
     }
-    assert.equal(seed["repo:audit-engine"]?.team_chat_id, "6129972728");
+    assert.equal(seed["repo:audit-engine"]?.team_chat_id, "5620033592");
     assert.equal(seed["repo:security-gate"]?.alias_of, "security-http3-api");
   });
 
@@ -130,7 +130,7 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
     const webCfg = await workerMod.resolveRepoConfig("web-nextjs", emptyKvEnv);
     assert.equal(webCfg.team_chat_id, "5243326621");
     const auditCfg = await workerMod.resolveRepoConfig("WORLD-OF-METARANG/audit-engine", emptyKvEnv);
-    assert.equal(auditCfg.team_chat_id, "6129972728");
+    assert.equal(auditCfg.team_chat_id, "5620033592");
   });
 
   it("dispatches sub-issue fan-out notifications via BaleRouterRPC.notifySubIssueFanout", async () => {
@@ -352,7 +352,7 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       await workerMod.default.fetch(req, env, ctx);
       await Promise.all(ctx.promises);
       assert.equal(sent.length, 1);
-      assert.equal(String(sent[0].body.chat_id), "6129972728");
+      assert.equal(String(sent[0].body.chat_id), "5620033592");
 
       const unauth = await workerMod.default.fetch(new Request("https://router.metarang.com/audit/bale-receipts"), env, ctx);
       assert.equal(unauth.status, 401);
@@ -1141,7 +1141,7 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       assert.ok(mainCard, "Expected central MAIN_PRS card");
       assert.ok(mainCard.body.text.includes("👀 داوران (Reviewers): 🤖 شورای داوری حاکمیتی (5 داور کنترل‌پلین)"));
 
-      // 4. Bot pull_request_review CHANGES_REQUESTED with METARANG-ARBITRATION-VETO dispatches VETO alert card
+      // 4. Bot pull_request_review CHANGES_REQUESTED with METARANG-ARBITRATION-VETO MUST be suppressed (eliminates dual 4/5 vs 0/5 VETO cards)
       sent.length = 0;
       waitTasks.length = 0;
       const revReq = await signGitHubRequest(
@@ -1174,9 +1174,57 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       const revRes = await workerMod.default.fetch(revReq, env, { waitUntil(p) { waitTasks.push(p); } });
       assert.equal(revRes.status, 200);
       await Promise.all(waitTasks);
-      assert.equal(sent.length, 2);
+      assert.equal(sent.length, 0, "Bot pull_request_review.submitted VETO MUST be suppressed in favor of canonical check_run");
+
+      // 4b. Canonical check_run (governance-arbitration-quorum failure) parses 4/5 APPROVE + 1/5 VETO accurately (never 0/5!)
+      sent.length = 0;
+      waitTasks.length = 0;
+      const checkRunSummaryTable = [
+        "| Arbiter | Vote | Rule Codes |",
+        "| :--- | :---: | :--- |",
+        "| `arbiter:task-hub` | ✅ APPROVE | `TH-PASS` |",
+        "| `arbiter:ci-actions` | ✅ APPROVE | `CI-PASS` |",
+        "| `arbiter:repo-topology-code-graph` | ✅ APPROVE | `TOPO-PASS` |",
+        "| `arbiter:metarang-media-docs` | ✅ APPROVE | `DOC-PASS` |",
+        "| `arbiter:audit-engine` | ⛔ VETO | `AUD-01` |",
+      ].join("\n");
+      const crReq = await signGitHubRequest(
+        workerMod,
+        "https://router.metarang.com/",
+        "check_run",
+        "arb-check-run-veto-001",
+        {
+          action: "completed",
+          repository: {
+            name: "task-hub",
+            full_name: "WORLD-OF-METARANG/task-hub",
+            html_url: "https://github.com/WORLD-OF-METARANG/task-hub",
+            owner: { login: "WORLD-OF-METARANG" },
+          },
+          sender: { login: "github-actions[bot]", type: "Bot" },
+          check_run: {
+            id: 987654,
+            name: "governance-arbitration-quorum",
+            conclusion: "failure",
+            head_sha: "abc1234567890def",
+            html_url: "https://github.com/WORLD-OF-METARANG/task-hub/runs/987654",
+            pull_requests: [{ number: 115 }],
+            output: {
+              title: "Arbitration Quorum VETO (4/5 approved, 1/5 veto)",
+              summary: checkRunSummaryTable,
+            },
+          },
+        }
+      );
+      const crRes = await workerMod.default.fetch(crReq, env, { waitUntil(p) { waitTasks.push(p); } });
+      assert.equal(crRes.status, 200);
+      await Promise.all(waitTasks);
+      assert.equal(sent.length, 2, "Canonical check_run VETO dispatches strictly once to team chat + MAIN_PRS");
       assert.ok(sent[0].body.text.includes("⛔ هشدار وتو شورای داوری حاکمیتی (VETO)"));
+      assert.ok(sent[0].body.text.includes("4/5 تأیید | 1/5 وتو"), `Expected 4/5 approved | 1/5 veto, got:\n${sent[0].body.text}`);
+      assert.ok(!sent[0].body.text.includes("0/5 تأیید"), "Must NEVER emit misparsed 0/5 VETO card");
       assert.ok(sent[0].body.text.includes("arbiter:audit-engine"));
+      assert.ok(!sent[0].body.text.includes("داور(های) وتوکننده: arbiter:task-hub"), "Approving arbiters must NOT be listed as vetoing arbiters");
 
       // 5. Dedicated VETO alert via BaleRouterRPC.notifyArbitrationVerdict
       sent.length = 0;
@@ -1260,12 +1308,12 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       assert.equal(res1.status, 200);
       await Promise.all(waitTasks1);
 
-      // Bale message MUST have been delivered cleanly with 0 KV.put calls on discussion webhook!
+      // Bale message MUST have been delivered cleanly even when compact KV ring write hits 429!
       assert.equal(sent.length, 1);
       assert.ok(sent[0].body.text.includes("دیسکاشن #501"));
-      assert.equal(kvPutCalls, 0, "Discussion webhook must execute 0 KV.put writes");
+      assert.equal(kvPutCalls, 1, "Discussion outbound send attempts strictly 1 compact KV ring write which SafeKV absorbs on 429");
 
-      // Trigger a /config KV write against the quota-exhausted namespace -> SafeKV must absorb 429 and trip UTC-midnight breaker!
+      // SafeKV breaker is ALREADY open from the 429; subsequent /config write uses in-memory LRU with 0 KV calls!
       const safeKv = workerMod.createSafeKV(env);
       const putRes = await safeKv.put("group_sub:501", JSON.stringify({ chat_id: "501" }));
       assert.equal(putRes.ok, true);
@@ -1966,11 +2014,13 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       assert.equal(mediaRes2.deduplicated, true, "Second isolate MUST deduplicate via Cloudflare Cache API (caches.default)");
       assert.equal(mediaRes2.sent, 0);
 
+      // Routine issue/PR/release webhooks perform 0 KV writes; only the 1 actual outbound Media card updates state:global_alert_dedup_ring_v1
       assert.equal(
         kvPutCalls.length,
-        0,
-        `Expected 0 KV.put calls across issue/PR/release/discussion/media events, got ${kvPutCalls.length}: ${JSON.stringify(kvPutCalls)}`
+        1,
+        `Expected strictly 1 compact KV ring write for outbound media card (0 for issue/PR/release/replay), got ${kvPutCalls.length}: ${JSON.stringify(kvPutCalls)}`
       );
+      assert.equal(kvPutCalls[0].key, workerMod.GLOBAL_ALERT_DEDUP_RING_KEY);
       assert.ok(edgeCacheStore.size > 0, "Ephemeral dedup/receipt keys must be written to Cache API instead of KV");
     } finally {
       globalThis.fetch = origFetch;
@@ -2030,7 +2080,7 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
     assert.ok(card.text.includes("🕒 زمان مخابره:") && card.text.includes("(IRST / UTC+03:30)"), "Timestamp must carry explicit (IRST / UTC+03:30) Tehran label");
   });
 
-  it("MR-PATH1-STEP4: prevents Discussion #219 concurrent duplicate broadcasts via in-flight Promise lock + Cache-Control: public, max-age=604800 (0 KV writes) and eliminates EN/FA title echo", async () => {
+  it("MR-PATH1-STEP4: prevents Discussion #219 concurrent duplicate broadcasts via in-flight Promise lock + Cache-Control: public, max-age=604800 + compact KV ring and eliminates EN/FA title echo", async () => {
     const sent = [];
     const origFetch = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
@@ -2117,7 +2167,33 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
 
       assert.equal(sent.length, 1, "Concurrent Discussion #219 calls must produce strictly 1 Bale broadcast");
       assert.equal(r1.sent + r2.sent, 1, "Exactly one concurrent RPC caller may send");
-      assert.equal(kvPutCalls.length, 0, "Media broadcast deduplication MUST perform strictly 0 KV.put writes");
+      assert.equal(kvPutCalls.length, 1, "Strictly 1 compact ring-buffer KV write for the winning outbound media broadcast");
+      assert.equal(kvPutCalls[0].key, workerMod.GLOBAL_ALERT_DEDUP_RING_KEY);
+
+      // Cold-colo isolate (empty EDGE_CACHE + fresh isolate KV wrapper) MUST deduplicate via state:global_alert_dedup_ring_v1 with 0 KV writes
+      const coldColoEnv = {
+        ...env,
+        EDGE_CACHE: {
+          async match() { return undefined; },
+          async put() {},
+          async delete() {},
+        },
+        REPO_REGISTRY_KV: {
+          get: (k) => baseKv.get(k),
+          put: async (k, v, opts) => {
+            kvPutCalls.push({ key: k, opts });
+            return baseKv.put(k, v, opts);
+          },
+          delete: (k) => baseKv.delete(k),
+        },
+      };
+      const coldRpc = new workerMod.BaleRouterRPC({}, coldColoEnv);
+      const coldRes = await coldRpc.notifyMediaPackage(payload219);
+      assert.equal(coldRes.ok, true);
+      assert.equal(coldRes.deduplicated, true);
+      assert.equal(coldRes.kv_ring_hit, true, "Cold colo with empty caches.default MUST dedup via global KV ring");
+      assert.equal(coldRes.sent, 0);
+      assert.equal(kvPutCalls.length, 1, "KV ring dedup hit MUST perform 0 additional KV writes");
 
       // Verify explicit Cache-Control: public, max-age=604800 on caches.default synthetic Response
       let foundMediaPkgCache = false;
@@ -2148,18 +2224,118 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       globalThis.fetch = origFetch;
     }
   });
-});
 
+  it("MR-PATH1-STEP4B: deduplicates failed workflow_run alerts across cold isolates via bounded 250-key KV ring while routine passed runs perform 0 KV writes", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/sendMessage")) {
+        sent.push({ url: u, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 9800 + sent.length } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    };
 
+    const kvPutKeys = [];
+    const baseKv = createMemoryKV(seed);
+    const makeEnv = () => ({
+      REPO_REGISTRY_KV: {
+        get: (k) => baseKv.get(k),
+        put: async (k, v, opts) => {
+          kvPutKeys.push(k);
+          return baseKv.put(k, v, opts);
+        },
+        delete: (k) => baseKv.delete(k),
+      },
+      EDGE_CACHE: {
+        async match() { return undefined; },
+        async put() {},
+        async delete() {},
+      },
+      GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+      BALE_BOT_TOKEN_1: "test-token-1",
+      BALE_BOT_TOKEN_2: "test-token-2",
+      BALE_BOT_TOKEN_3: "test-token-3",
+      FALLBACK_DEV_CHAT_ID: "4812582801",
+    });
 
-describe("REPO-041 multiverse-foundation Bale routing", () => {
-  it("kv-seed.json registers repo:multiverse-foundation on AI/MCP channel 5436258085", async () => {
-  const fs = await import("node:fs");
-  const seed = JSON.parse(fs.readFileSync(new URL("../kv-seed.json", import.meta.url), "utf8"));
-  const cfg = seed["repo:multiverse-foundation"];
-  assert.ok(cfg, "repo:multiverse-foundation missing from kv-seed.json");
-  assert.equal(cfg.team_chat_id, "5436258085");
-  assert.equal(cfg.enable_translation, true);
-    assert.match(cfg.project_title_en, /Multiverse Foundation/i);
+    try {
+      const nowIso = new Date().toISOString();
+      // 1. Routine passed workflow_run -> 0 messages, 0 KV writes
+      const passTasks = [];
+      const passReq = await signGitHubRequest(workerMod, "https://router.metarang.com/", "workflow_run", "wf-pass-1", {
+        action: "completed",
+        repository: { name: "multiverse-foundation", full_name: "WORLD-OF-METARANG/multiverse-foundation", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri" },
+        workflow_run: { id: 51039413999, run_attempt: 1, name: "MetaRang Unified Governance & CI", conclusion: "success", head_branch: "main", updated_at: nowIso },
+      });
+      await workerMod.default.fetch(passReq, makeEnv(), { waitUntil(p) { passTasks.push(p); } });
+      await Promise.all(passTasks);
+      assert.equal(sent.length, 0);
+      assert.equal(kvPutKeys.length, 0, "Routine passed workflow_run MUST perform 0 KV writes");
+
+      // 2. First failed workflow_run 51039413487 -> dispatches once to 4972413973 and records compact ring key
+      const failPayload = {
+        action: "completed",
+        repository: { name: "multiverse-foundation", full_name: "WORLD-OF-METARANG/multiverse-foundation", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "hosseinqadiri" },
+        workflow_run: { id: 51039413487, run_attempt: 1, name: "MetaRang Unified Governance & CI", conclusion: "failure", head_branch: "main", html_url: "https://github.com/WORLD-OF-METARANG/multiverse-foundation/actions/runs/51039413487", updated_at: nowIso },
+      };
+      const failTasks1 = [];
+      const failReq1 = await signGitHubRequest(workerMod, "https://router.metarang.com/", "workflow_run", "wf-fail-1", failPayload);
+      await workerMod.default.fetch(failReq1, makeEnv(), { waitUntil(p) { failTasks1.push(p); } });
+      await Promise.all(failTasks1);
+      assert.equal(sent.length, 1);
+      assert.equal(String(sent[0].body.chat_id), "4972413973");
+      assert.equal(kvPutKeys.length, 1);
+      assert.equal(kvPutKeys[0], workerMod.GLOBAL_ALERT_DEDUP_RING_KEY);
+
+      // 3. Cold-isolate replay of identical workflow_run 51039413487 -> suppressed with 0 additional sends & 0 KV writes
+      const failTasks2 = [];
+      const failReq2 = await signGitHubRequest(workerMod, "https://router.metarang.com/", "workflow_run", "wf-fail-2-replay", failPayload);
+      await workerMod.default.fetch(failReq2, makeEnv(), { waitUntil(p) { failTasks2.push(p); } });
+      await Promise.all(failTasks2);
+      assert.equal(sent.length, 1, "Duplicate cold-isolate workflow_run failure alert MUST be suppressed via KV ring");
+      assert.equal(kvPutKeys.length, 1, "Deduplicated workflow_run hit MUST perform 0 additional KV writes");
+
+      // 4. Verify strict 250-entry ring buffer cap
+      const ringEnv = makeEnv();
+      for (let i = 1; i <= 260; i++) {
+        await workerMod.recordKeyInGlobalAlertRing(`media:${1000 + i}:COMPLETED`, ringEnv);
+      }
+      const storedRing = await workerMod.readGlobalAlertRing(ringEnv);
+      assert.equal(storedRing.length, workerMod.GLOBAL_ALERT_DEDUP_RING_MAX);
+      assert.equal(storedRing.length, 250);
+      assert.equal(storedRing[0], "media:1011:COMPLETED");
+      assert.equal(storedRing[249], "media:1260:COMPLETED");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
+
+describe("MR-PATH1-STEP4B: 4 newly created Bale workgroups in kv-seed.json", () => {
+  it("maps audit-engine, multiverse-foundation, executive-specs/repo-topology/.github, and shared-contracts/shared-sdk to their dedicated workgroups", async () => {
+    const fs = await import("node:fs");
+    const seedDoc = JSON.parse(fs.readFileSync(new URL("../kv-seed.json", import.meta.url), "utf8"));
+    const expected = {
+      "repo:audit-engine": { chatId: "5620033592", url: "http://ble.ir/audit_engine" },
+      "repo:multiverse-foundation": { chatId: "4972413973", url: "http://ble.ir/multiverse_foundation" },
+      "repo:executive-specs": { chatId: "4360311841", url: "http://ble.ir/executive_specs_repo_topology" },
+      "repo:repo-topology": { chatId: "4360311841", url: "http://ble.ir/executive_specs_repo_topology" },
+      "repo:.github": { chatId: "4360311841", url: "http://ble.ir/executive_specs_repo_topology" },
+      "repo:shared-contracts": { chatId: "5243673563", url: "http://ble.ir/shared_contracts_shared_sdk" },
+      "repo:shared-sdk": { chatId: "5243673563", url: "http://ble.ir/shared_contracts_shared_sdk" },
+    };
+    for (const [key, exp] of Object.entries(expected)) {
+      const cfg = seedDoc[key];
+      assert.ok(cfg, `${key} missing from kv-seed.json`);
+      assert.equal(cfg.team_chat_id, exp.chatId, `${key} expected team_chat_id=${exp.chatId}, got ${cfg.team_chat_id}`);
+      assert.equal(cfg.bale_group_url, exp.url, `${key} expected bale_group_url=${exp.url}`);
+      assert.equal(cfg.enable_translation, true);
+    }
+    assert.match(seedDoc["repo:multiverse-foundation"].project_title_en, /Multiverse Foundation/i);
+  });
+});
+

@@ -225,13 +225,15 @@
     "enable_translation": true
   },
   "repo:.github": {
-    "team_chat_id": "5598386950",
+    "team_chat_id": "4360311841",
+    "bale_group_url": "http://ble.ir/executive_specs_repo_topology",
     "project_title_fa": "موتور مرکزی CI/CD و دروازه امنیتی متارنگ",
     "project_title_en": "MetaRang Unified CI/CD & Security Engine",
     "enable_translation": true
   },
   "repo:repo-topology": {
-    "team_chat_id": "5906419774",
+    "team_chat_id": "4360311841",
+    "bale_group_url": "http://ble.ir/executive_specs_repo_topology",
     "project_title_fa": "توپولوژی معماری و شناسنامه ۳۹ مخزن متارنگ",
     "project_title_en": "MetaRang 39-Repo Architecture Topology",
     "enable_translation": true
@@ -249,31 +251,36 @@
     "enable_translation": true
   },
   "repo:shared-contracts": {
-    "team_chat_id": "5703121948",
+    "team_chat_id": "5243673563",
+    "bale_group_url": "http://ble.ir/shared_contracts_shared_sdk",
     "project_title_fa": "قراردادهای واسط میان‌مخزنی متارنگ (Proto/OpenAPI/ABI)",
     "project_title_en": "MetaRang Cross-Repo Shared Contracts",
     "enable_translation": true
   },
   "repo:shared-sdk": {
-    "team_chat_id": "5619503559",
+    "team_chat_id": "5243673563",
+    "bale_group_url": "http://ble.ir/shared_contracts_shared_sdk",
     "project_title_fa": "کیت توسعه نرم‌افزاری مشترک کلاینت و سرور متارنگ (Shared SDK)",
     "project_title_en": "MetaRang Shared Runtime Client/Server SDK",
     "enable_translation": true
   },
   "repo:executive-specs": {
-    "team_chat_id": "5906419774",
+    "team_chat_id": "4360311841",
+    "bale_group_url": "http://ble.ir/executive_specs_repo_topology",
     "project_title_fa": "اسناد معماری کلان و RFCهای اجرایی متارنگ",
     "project_title_en": "MetaRang Executive Architecture RFCs",
     "enable_translation": true
   },
   "repo:audit-engine": {
-    "team_chat_id": "6129972728",
+    "team_chat_id": "5620033592",
+    "bale_group_url": "http://ble.ir/audit_engine",
     "project_title_fa": "موتور بازرسی زیرساخت و پایش ۴۰ مخزن متارنگ",
     "project_title_en": "MetaRang 40-Repo Infrastructure Audit Engine",
     "enable_translation": true
   },
   "repo:multiverse-foundation": {
-    "team_chat_id": "5436258085",
+    "team_chat_id": "4972413973",
+    "bale_group_url": "http://ble.ir/multiverse_foundation",
     "project_title_fa": "بنیاد متاورس، کامپایلر MFL و سنتزگر ابزارهای IoT متارنگ (REPO-041)",
     "project_title_en": "MetaRang Multiverse Foundation — MFL Compiler & IoT Synthesizer (REPO-041)",
     "enable_translation": true

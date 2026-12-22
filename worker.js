@@ -279,6 +279,17 @@ import {
   extractForensicReferencesFromIssue,
   enrichForensicLinksInText,
 } from "./src/forensic-links.js";
+import {
+  GLOBAL_ALERT_DEDUP_RING_KEY,
+  GLOBAL_ALERT_DEDUP_RING_MAX,
+  buildMediaRingKey,
+  buildWorkflowRunRingKey,
+  buildVetoRingKey,
+  readGlobalAlertRing,
+  isKeyInGlobalAlertRing,
+  recordKeyInGlobalAlertRing,
+  parseArbitrationVetoSummary,
+} from "./src/global-alert-dedup.js";
 
 function getXpIdempotencyLockMap(envObj) {
   if (!isMockTestEnv(envObj)) {
@@ -1071,27 +1082,22 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     };
     const verdict = stateMap[reviewState] || review.state;
     const reviewUrl = review.html_url || pr.html_url;
-    const isArbitrationVeto =
-      reviewState === "changes_requested" &&
-      (reviewBody.includes("METARANG-ARBITRATION-VETO") || reviewBody.includes("governance-arbitration-quorum"));
+    const senderLoginLower = String(sender.login || "").toLowerCase();
+    const isGovernanceBot =
+      isBotSender ||
+      senderLoginLower === "world-of-metarang-governance-app[bot]" ||
+      senderLoginLower === "github-actions[bot]";
+    const hasArbitrationDigestMarker =
+      reviewBody.includes("METARANG-ARBITRATION-VETO") ||
+      reviewBody.includes("METARANG-ARBITRATION-DIGEST") ||
+      reviewBody.includes("METARANG-ARBITRATION") ||
+      reviewBody.includes("governance-arbitration-quorum");
 
-    if (isBotSender && isArbitrationVeto) {
-      const vetoCard = formatArbitrationVetoCard({
-        repo_slug: repoName,
-        project_title_fa: projectName,
-        pr_number: pr.number,
-        pr_title: pr.title || "",
-        pr_author: pr.user?.login || "unknown",
-        pr_url: reviewUrl || pr.html_url || repoUrl,
-        verdict: "VETO",
-        veto_arbiters: extractVetoArbitersFromBody(reviewBody),
-        reasons: [cleanSnippet(reviewBody, 550)],
-        time_fa: timeFa,
-      });
-      queueMessage(teamChatId, vetoCard);
-      queueMessage(CENTRAL_CHANNELS.MAIN_PRS, vetoCard);
-    } else if (isBotSender) {
-      // Routine automated bot review pings suppressed in workgroups
+    if (isGovernanceBot || hasArbitrationDigestMarker) {
+      // Suppress duplicate VETO / automated governance broadcasts on pull_request_review.submitted.
+      // Canonical VETO cards are emitted strictly by `check_run` (`governance-arbitration-quorum`)
+      // and `BaleRouterRPC.notifyArbitrationVerdict` to eliminate dual 4/5 vs 0/5 alerts.
+      return;
     } else {
       const shortReview = cleanSnippet(reviewBody, 500);
       const msg = [
@@ -1116,16 +1122,32 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
   ) {
     const cr = payload.check_run || {};
     const linkedPr = Array.isArray(cr.pull_requests) && cr.pull_requests.length ? cr.pull_requests[0] : {};
+    const prNumber = linkedPr.number || 0;
+    const vetoRingKey = buildVetoRingKey(repoName, prNumber, cr.head_sha || cr.id || "latest");
+    if (vetoRingKey) {
+      const cachedHit = await ephemeralCacheGet(`ring:${vetoRingKey}`, env);
+      if (cachedHit === "1") return;
+      if (await isKeyInGlobalAlertRing(vetoRingKey, env)) {
+        await ephemeralCachePut(`ring:${vetoRingKey}`, "1", 604800, env);
+        return;
+      }
+      await ephemeralCachePut(`ring:${vetoRingKey}`, "1", 604800, env);
+      await recordKeyInGlobalAlertRing(vetoRingKey, env);
+    }
+
     const summaryText = String(cr.output?.summary || cr.output?.title || "");
+    const parsedVeto = parseArbitrationVetoSummary(summaryText, cr.output?.title || "");
     const vetoCard = formatArbitrationVetoCard({
       repo_slug: repoName,
       project_title_fa: projectName,
-      pr_number: linkedPr.number || 0,
+      pr_number: prNumber,
       pr_title: cr.output?.title || `Check Run #${cr.id || ""}`,
       pr_author: payload.sender?.login || "contributor",
       pr_url: cr.html_url || repoUrl,
       verdict: "VETO",
-      veto_arbiters: extractVetoArbitersFromBody(summaryText),
+      approved_count: parsedVeto.approved_count,
+      veto_count: parsedVeto.veto_count,
+      veto_arbiters: parsedVeto.veto_arbiters,
       reasons: [cleanSnippet(summaryText || "یک یا چند داور کنترل‌پلین رأی VETO ثبت کرده‌اند.", 550)],
       time_fa: timeFa,
     });
@@ -1301,6 +1323,23 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     const runTimestampMs = runTimestampIso ? Date.parse(runTimestampIso) : NaN;
     if (!Number.isNaN(runTimestampMs) && Date.now() - runTimestampMs > STALE_WORKFLOW_RUN_MAX_AGE_MS) {
       return;
+    }
+
+    const wfRingKey = buildWorkflowRunRingKey(
+      repoName,
+      wf.id || 0,
+      wf.run_attempt || 1,
+      wf.conclusion || "failure"
+    );
+    if (wfRingKey) {
+      const cachedHit = await ephemeralCacheGet(`ring:${wfRingKey}`, env);
+      if (cachedHit === "1") return;
+      if (await isKeyInGlobalAlertRing(wfRingKey, env)) {
+        await ephemeralCachePut(`ring:${wfRingKey}`, "1", 604800, env);
+        return;
+      }
+      await ephemeralCachePut(`ring:${wfRingKey}`, "1", 604800, env);
+      await recordKeyInGlobalAlertRing(wfRingKey, env);
     }
 
     const wfName = wf.name || "CI/CD Workflow";
@@ -3630,7 +3669,7 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
       }
     };
 
-    // 3. Cross-isolate Cloudflare Cache API (`caches.default`) + isolate LRU check (0 KV.put writes)
+    // 3. Cross-isolate Cloudflare Cache API (`caches.default`) + isolate LRU check
     for (const lk of lockKeysToCheck) {
       const existing = await ephemeralCacheGet(lk, env);
       if (existing === "1") {
@@ -3645,7 +3684,28 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
         };
       }
     }
-    // Persist canonical stage locks BEFORE Bale HTTP send with explicit Cache-Control: public, max-age=604800 (0 KV writes)
+
+    // 3b. Cross-colo persistent compact KV ring-buffer check (`state:global_alert_dedup_ring_v1`, 0 KV writes on hit)
+    const mediaRingKey = isExplicitStampedReplay
+      ? ""
+      : buildMediaRingKey(discNum, lifecycleStage, canonicalId);
+    if (mediaRingKey && (await isKeyInGlobalAlertRing(mediaRingKey, env))) {
+      for (const lk of lockKeysToPersist) {
+        await ephemeralCachePut(lk, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
+      }
+      return {
+        ok: true,
+        deduplicated: true,
+        kv_ring_hit: true,
+        sent: 0,
+        discussion_number: discNum || null,
+        canonical_id: fallbackCanonicalId || null,
+        lifecycle_stage: lifecycleStage,
+        lock_key: mediaRingKey,
+      };
+    }
+
+    // Persist canonical stage locks in isolate LRU + caches.default BEFORE Bale HTTP send
     for (const lk of lockKeysToPersist) {
       await ephemeralCachePut(lk, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
     }
@@ -3708,7 +3768,7 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
     });
 
     if (!sendRes || !sendRes.ok) {
-      // Release locks on genuine delivery failure so the next cron retry succeeds
+      // Release locks on genuine delivery failure so the next cron retry succeeds (0 KV writes)
       await releaseLocks();
       return {
         ok: false,
@@ -3723,6 +3783,9 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
     }
 
     if (!sendRes.deduplicated) {
+      if (mediaRingKey) {
+        await recordKeyInGlobalAlertRing(mediaRingKey, env);
+      }
       await dispatchToSubscribedGroups(
         {
           event_category: "media_packages",
@@ -4097,11 +4160,27 @@ export class BaleRouterRPC extends WorkerEntrypoint {
     const cfg = await resolveRepoConfig(cleanRepo || "task-hub", this.env);
     const chatId = cfg.team_chat_id || this.env.FALLBACK_DEV_CHAT_ID;
     const verdict = String(payload.verdict || "VETO").toUpperCase();
+    const prNumber = payload.pr_number || 0;
+    const vetoMarker = payload.head_sha || payload.check_run_id || payload.delivery_id || "";
+    const vetoRingKey = verdict === "VETO" && vetoMarker ? buildVetoRingKey(cleanRepo, prNumber, vetoMarker) : "";
+    if (vetoRingKey) {
+      const cachedHit = await ephemeralCacheGet(`ring:${vetoRingKey}`, this.env);
+      if (cachedHit === "1") {
+        return { ok: true, deduplicated: true, verdict, repo: cleanRepo, chat_id: chatId };
+      }
+      if (await isKeyInGlobalAlertRing(vetoRingKey, this.env)) {
+        await ephemeralCachePut(`ring:${vetoRingKey}`, "1", 604800, this.env);
+        return { ok: true, deduplicated: true, kv_ring_hit: true, verdict, repo: cleanRepo, chat_id: chatId };
+      }
+      await ephemeralCachePut(`ring:${vetoRingKey}`, "1", 604800, this.env);
+      await recordKeyInGlobalAlertRing(vetoRingKey, this.env);
+    }
+
     const timeFa = formatJalaliDateTime(new Date());
     const card = formatArbitrationVetoCard({
       repo_slug: cleanRepo || "task-hub",
       project_title_fa: cfg.project_title_fa || cleanRepo,
-      pr_number: payload.pr_number || 0,
+      pr_number: prNumber,
       pr_title: payload.pr_title || "",
       pr_author: payload.pr_author || "contributor",
       pr_url: payload.pr_url || `https://github.com/WORLD-OF-METARANG/${cleanRepo}`,
@@ -4112,7 +4191,7 @@ export class BaleRouterRPC extends WorkerEntrypoint {
       reasons: payload.reasons || [],
       time_fa: timeFa,
     });
-    const deliveryKey = `arb:${cleanRepo}:${payload.pr_number || 0}:${verdict}`;
+    const deliveryKey = `arb:${cleanRepo}:${prNumber}:${verdict}`;
     await sendWithThreeBotPool(chatId, card, this.env, {
       repoName: cleanRepo || "task-hub",
       eventType: "governance_arbitration_veto",
@@ -4132,8 +4211,8 @@ export class BaleRouterRPC extends WorkerEntrypoint {
         repo: cleanRepo || "task-hub",
         repo_full_name: `${ALLOWED_ORG}/${cleanRepo || "task-hub"}`,
         project_title_fa: cfg.project_title_fa || cleanRepo,
-        number: payload.pr_number || null,
-        title: cleanSnippet(payload.pr_title || `PR #${payload.pr_number || ""}`, 220),
+        number: prNumber || null,
+        title: cleanSnippet(payload.pr_title || `PR #${prNumber || ""}`, 220),
         title_fa_translation: "",
         author: payload.pr_author || "contributor",
         timestamp: timeFa,
@@ -4160,10 +4239,8 @@ export class BaleRouterRPC extends WorkerEntrypoint {
 const GOVERNANCE_COUNCIL_LABEL_FA = "🤖 شورای داوری حاکمیتی (5 داور کنترل‌پلین)";
 
 function extractVetoArbitersFromBody(text = "") {
-  const matches = [...String(text || "").matchAll(/arbiter:[a-z0-9._-]+(?::[a-z0-9._-]+)*/gi)].map((m) =>
-    m[0].toLowerCase()
-  );
-  return [...new Set(matches)];
+  const parsed = parseArbitrationVetoSummary(text, "");
+  return parsed.veto_arbiters.filter((a) => a !== "arbiter:governance-council");
 }
 
 function formatPrReviewersLine(pr = {}, arbitrationSummary = null) {
@@ -4261,6 +4338,15 @@ export {
   ephemeralCacheGet,
   ephemeralCachePut,
   ephemeralCacheDelete,
+  GLOBAL_ALERT_DEDUP_RING_KEY,
+  GLOBAL_ALERT_DEDUP_RING_MAX,
+  buildMediaRingKey,
+  buildWorkflowRunRingKey,
+  buildVetoRingKey,
+  readGlobalAlertRing,
+  isKeyInGlobalAlertRing,
+  recordKeyInGlobalAlertRing,
+  parseArbitrationVetoSummary,
   MEDIA_CATEGORY_LABELS_FA,
   verifyGitHubSignature,
   computeHmacSha256Hex,
