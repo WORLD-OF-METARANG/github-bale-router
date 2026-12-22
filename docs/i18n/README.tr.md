@@ -8,7 +8,7 @@
   <meta itemprop="inLanguage" content="tr-TR" />
 </div>
 
-![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![40-Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
+![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![Org Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
 
 **Resmi Diller (7/7):** [English](../../README.md) · [فارسی](README.fa.md) · [العربية](README.ar.md) · [Русский](README.ru.md) · [简体中文](README.zh.md) · [Türkçe](README.tr.md) · [日本語](README.ja.md)
 
@@ -54,7 +54,7 @@
 ```mermaid
 flowchart LR
     subgraph Producers["Upstream Event & RPC Producers"]
-        GH["GitHub Org Webhooks\n(40 WORLD-OF-METARANG Repos)"]
+        GH["GitHub Org Webhooks\n(Active WORLD-OF-METARANG Repos · 41)"]
         TH["task-hub Worker\n(Service Binding -> BaleRouterRPC)"]
         AE["audit-engine\n(Plane B Probes & Escalations)"]
     end
@@ -285,7 +285,7 @@ Yol haritasındaki teknik borç öğeleri ayrıca monolitik `worker.js` modüler
 | :--- | :--- | :--- |
 | [`audit-engine`](https://github.com/WORLD-OF-METARANG/audit-engine) | `catalog/devops-cybersecurity/github-bale-router/FORENSIC_DOSSIER.md` | 408 sinyalli adli denetim, Plane B yoklamaları ve canlı SVG rozetleri. |
 | [`code-graph`](https://github.com/WORLD-OF-METARANG/code-graph) | `snapshots/repos/github-bale-router.symbols.json` | 35 sembollü AST anlık görüntüsü ve etki alanı grafiği. |
-| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` ve `agents-guides/github-bale-router.GEMINI.md` | `kv-seed.json` içine yansıtılan 40 depoluk resmi topoloji kaydı. |
+| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` ve `agents-guides/github-bale-router.GEMINI.md` | `kv-seed.json` içine yansıtılan aktif (41 depoluk) resmi topoloji kaydı. |
 | [`task-hub`](https://github.com/WORLD-OF-METARANG/task-hub) | Ana Görevler ve `BaleRouterRPC` Dağıtım Worker'ı | `Task-UID` yönetişimi ve XP atfı için tek giriş noktası. |
 | [`ci-actions`](https://github.com/WORLD-OF-METARANG/ci-actions) | `@v2` Yeniden Kullanılabilir İş Akışları ve `configs/gate-status.json` | Dörtlü zorunlu kapı motoru ve Kill-Switch olay kaynağı. |
 | [`metarang-media`](https://github.com/WORLD-OF-METARANG/metarang-media) | Tartışmalar ve 22 Sütunlu `Discussions_Queue` | Çevrilmiş 22 sütunlu Medya Özetlerinin üst kaynağı. |

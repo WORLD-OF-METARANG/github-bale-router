@@ -8,7 +8,7 @@
   <meta itemprop="inLanguage" content="en-US" />
 </div>
 
-![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![40-Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
+![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![Org Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
 
 **Official Languages (7/7):** [English](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/README.md) · [فارسی](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.fa.md) · [العربية](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.ar.md) · [Русский](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.ru.md) · [简体中文](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.zh.md) · [Türkçe](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.tr.md) · [日本語](https://github.com/WORLD-OF-METARANG/github-bale-router/blob/main/docs/i18n/README.ja.md)
 
@@ -54,7 +54,7 @@ Breaking changes to `wrangler.toml`, `BaleRouterRPC`, or `kv-seed.json` impact a
 ```mermaid
 flowchart LR
     subgraph Producers["Upstream Event & RPC Producers"]
-        GH["GitHub Org Webhooks\n(40 WORLD-OF-METARANG Repos)"]
+        GH["GitHub Org Webhooks\n(Active WORLD-OF-METARANG Repos · 41)"]
         TH["task-hub Worker\n(Service Binding -> BaleRouterRPC)"]
         AE["audit-engine\n(Plane B Probes & Escalations)"]
     end
@@ -263,7 +263,7 @@ Every PR runs `.github/workflows/metarang-core.yml` against the **Zero-Override 
 | **`SEC-BR-01`** | **CRITICAL** | `worker.js:193-195,1472-1519` | Unauthenticated `GET /?test=1&chat_id=<id>&bot=<1\|2\|3>` lets anonymous callers trigger 3-bot Bale messages, consume AI quota, and read `sample_kv_lookup`. | `MR-BR-01-LOCK-TEST-ENDPOINT` (**P0**) |
 | **`SEC-BR-02`** | **HIGH** | `worker.js:223-228` | Fail-open HMAC check skips signature verification when `GITHUB_WEBHOOK_SECRET` is empty instead of failing closed (`500`/`401`). | `MR-BR-02-FAIL-CLOSED-HMAC` (**P0**) |
 | **`SEC-BR-03`** | **HIGH** | `worker.js:82-89,1433-1436` | Non-constant-time `Array.includes()` / `!==` comparisons and secret domain reuse (`GITHUB_WEBHOOK_SECRET` accepted on audit reads). | `MR-BR-02-FAIL-CLOSED-HMAC` (**P0**) |
-| **`SEC-BR-04`** | **HIGH** | `kv-seed.json` | Omits `repo:audit-engine` (`REPO-040`) while keeping legacy `repo:security-gate`, drifting from 40-repo KV parity. | `MR-BR-03-KV-40REPO-PARITY` (**P1**) |
+| **`SEC-BR-04`** | **HIGH** | `kv-seed.json` | Omits `repo:audit-engine` (`REPO-040`) while keeping legacy `repo:security-gate`, drifting from 41-repo KV parity. | `MR-BR-03-KV-40REPO-PARITY` (**P1**) |
 | **`SEC-BR-05`** | **MEDIUM** | `worker.js:161-251` | No inbound rate-limit or payload-size cap before `request.text()` / `JSON.parse()`. | `MR-BR-04-MODULARIZE-WORKER` (**P1**) |
 
 Roadmap debt items also track modularizing monolithic `worker.js` (`PERF-BR-01` -> `MR-BR-04-MODULARIZE-WORKER`), sharding single-key `bale_recent_receipts` RMW updates (`PERF-BR-02` -> `MR-BR-05-RECEIPT-SHARDING`), and pinning `wrangler` (`DEBT-BR-01`).
@@ -285,7 +285,7 @@ Roadmap debt items also track modularizing monolithic `worker.js` (`PERF-BR-01` 
 | :--- | :--- | :--- |
 | [`audit-engine`](https://github.com/WORLD-OF-METARANG/audit-engine) | `catalog/devops-cybersecurity/github-bale-router/FORENSIC_DOSSIER.md` | 408-signal forensic audit, Plane B probes, live SVG badges. |
 | [`code-graph`](https://github.com/WORLD-OF-METARANG/code-graph) | `snapshots/repos/github-bale-router.symbols.json` | 35-symbol AST snapshot & blast-radius graph. |
-| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` & `agents-guides/github-bale-router.GEMINI.md` | Canonical 40-repo topology registry mirrored in `kv-seed.json`. |
+| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` & `agents-guides/github-bale-router.GEMINI.md` | Canonical 41-repo topology registry mirrored in `kv-seed.json`. |
 | [`task-hub`](https://github.com/WORLD-OF-METARANG/task-hub) | Master Issues & `BaleRouterRPC` Fan-Out Worker | Single point of entry for `Task-UID` governance & XP attribution. |
 | [`ci-actions`](https://github.com/WORLD-OF-METARANG/ci-actions) | `@v2` Reusable Workflows & `configs/gate-status.json` | Zero-Override 4-gate engine & Kill-Switch source. |
 | [`metarang-media`](https://github.com/WORLD-OF-METARANG/metarang-media) | Discussions & 22-Col `Discussions_Queue` | Source for translated 22-column Actionable Media Briefs. |

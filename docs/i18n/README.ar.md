@@ -7,7 +7,7 @@
   <meta itemprop="version" content="AUDIT-v2026.12.19-R3" />
   <meta itemprop="inLanguage" content="ar-SA" />
 
-![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![40-Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
+![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![Org Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
 
 **اللغات الرسمية (7/7):** [English](../../README.md) · [فارسی](README.fa.md) · [العربية](README.ar.md) · [Русский](README.ru.md) · [简体中文](README.zh.md) · [Türkçe](README.tr.md) · [日本語](README.ja.md)
 
@@ -53,7 +53,7 @@
 ```mermaid
 flowchart LR
     subgraph Producers["Upstream Event & RPC Producers"]
-        GH["GitHub Org Webhooks\n(40 WORLD-OF-METARANG Repos)"]
+        GH["GitHub Org Webhooks\n(Active WORLD-OF-METARANG Repos · 41)"]
         TH["task-hub Worker\n(Service Binding -> BaleRouterRPC)"]
         AE["audit-engine\n(Plane B Probes & Escalations)"]
     end
@@ -262,7 +262,7 @@ npx wrangler deploy
 | **`SEC-BR-01`** | **حرجة** | `worker.js:193-195,1472-1519` | نقطة `GET /?test=1&chat_id=<id>&bot=<1\|2\|3>` غير المصادق عليها تتيح إرسال رسائل Bale، واستنزاف حصة AI، وكشف `sample_kv_lookup`. | `MR-BR-01-LOCK-TEST-ENDPOINT` (**P0**) |
 | **`SEC-BR-02`** | **عالية** | `worker.js:223-228` | فشل مفتوح في HMAC يتجاوز التحقق من التوقيع عند خلو `GITHUB_WEBHOOK_SECRET` بدلاً من الفشل المغلق (`500`/`401`). | `MR-BR-02-FAIL-CLOSED-HMAC` (**P0**) |
 | **`SEC-BR-03`** | **عالية** | `worker.js:82-89,1433-1436` | مقارنات غير ثابتة الزمن (`Array.includes()` / `!==`) وقبول `GITHUB_WEBHOOK_SECRET` كمفتاح قراءة للتدقيق. | `MR-BR-02-FAIL-CLOSED-HMAC` (**P0**) |
-| **`SEC-BR-04`** | **عالية** | `kv-seed.json` | غياب `repo:audit-engine` (`REPO-040`) مع بقاء `repo:security-gate` القديم، ما يخلّ بتكافؤ 40 مستودعاً في KV. | `MR-BR-03-KV-40REPO-PARITY` (**P1**) |
+| **`SEC-BR-04`** | **عالية** | `kv-seed.json` | غياب `repo:audit-engine` (`REPO-040`) مع بقاء `repo:security-gate` القديم، ما يخلّ بتكافؤ 41 مستودعاً نشطاً في KV. | `MR-BR-03-KV-40REPO-PARITY` (**P1**) |
 | **`SEC-BR-05`** | **متوسطة** | `worker.js:161-251` | غياب تحديد المعدل وسقف حجم الحمولة قبل `request.text()` و`JSON.parse()`. | `MR-BR-04-MODULARIZE-WORKER` (**P1**) |
 
 تتضمن خارطة طريق الديون التقنية أيضاً تقسيم `worker.js` الأحادي إلى وحدات (`PERF-BR-01` -> `MR-BR-04-MODULARIZE-WORKER`)، وتجزئة تحديثات `bale_recent_receipts` (`PERF-BR-02` -> `MR-BR-05-RECEIPT-SHARDING`)، وتثبيت إصدار `wrangler` (`DEBT-BR-01`).
@@ -284,7 +284,7 @@ npx wrangler deploy
 | :--- | :--- | :--- |
 | [`audit-engine`](https://github.com/WORLD-OF-METARANG/audit-engine) | `catalog/devops-cybersecurity/github-bale-router/FORENSIC_DOSSIER.md` | تدقيق جنائي بـ 408 إشارات، مجسّات المستوى B، وشارات SVG الحية. |
 | [`code-graph`](https://github.com/WORLD-OF-METARANG/code-graph) | `snapshots/repos/github-bale-router.symbols.json` | لقطة AST لـ 35 رمزاً ومخطط نطاق التأثير. |
-| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` و`agents-guides/github-bale-router.GEMINI.md` | سجل الطوبولوجيا الرسمي لـ 40 مستودعاً المنعكس في `kv-seed.json`. |
+| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` و`agents-guides/github-bale-router.GEMINI.md` | سجل الطوبولوجيا الرسمي لـ 41 مستودعاً نشطاً المنعكس في `kv-seed.json`. |
 | [`task-hub`](https://github.com/WORLD-OF-METARANG/task-hub) | القضايا الرئيسية وعامل توزيع `BaleRouterRPC` | نقطة الدخول الموحّدة لحوكمة `Task-UID` وإسناد XP. |
 | [`ci-actions`](https://github.com/WORLD-OF-METARANG/ci-actions) | تدفقات `@v2` و`configs/gate-status.json` | محرك البوابات الأربع الإلزامية ومصدر إشارات Kill-Switch. |
 | [`metarang-media`](https://github.com/WORLD-OF-METARANG/metarang-media) | النقاشات وجدول `Discussions_Queue` ذو 22 عموداً | مصدر البطاقات الإعلامية المترجمة. |
