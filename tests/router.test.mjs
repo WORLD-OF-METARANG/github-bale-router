@@ -2339,3 +2339,182 @@ describe("MR-PATH1-STEP4B: 4 newly created Bale workgroups in kv-seed.json", () 
   });
 });
 
+describe("MR-PATH1-STEP4C: Bot-Branch Storm Coalescing & Dependabot TH-04-QUEUED VETO Suppression", () => {
+  it("coalesces multiple failed workflow_run alerts on dependabot/*, renovate/*, and chore/auto-* by (repo, head_branch, head_sha, conclusion) to at most 1 card", async () => {
+    const workerMod = await import("../worker.js");
+    const origFetch = globalThis.fetch;
+    const sent = [];
+    const kvStore = new Map();
+
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes("tapi.bale.ai")) {
+        sent.push({ url: u, body: JSON.parse(init.body || "{}") });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: sent.length } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const makeEnv = () => ({
+      GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+      BALE_BOT_TOKEN: "bot-token-1",
+      BALE_BOT_TOKEN_2: "bot-token-2",
+      BALE_BOT_TOKEN_3: "bot-token-3",
+      FALLBACK_DEV_CHAT_ID: "4769262518",
+      REPO_REGISTRY_KV: {
+        async get(k) { return kvStore.get(k) ?? null; },
+        async put(k, v) { kvStore.set(k, v); },
+        async delete(k) { kvStore.delete(k); },
+      },
+    });
+
+    try {
+      const nowIso = new Date().toISOString();
+      const sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+      // 5 distinct workflow_run IDs on the same dependabot/* branch + SHA -> strictly 1 Bale diagnostic card
+      for (let i = 1; i <= 5; i++) {
+        const wfPayload = {
+          action: "completed",
+          repository: { name: "contracts-sovereign-assets", full_name: "WORLD-OF-METARANG/contracts-sovereign-assets", owner: { login: "WORLD-OF-METARANG" } },
+          sender: { login: "dependabot[bot]" },
+          workflow_run: {
+            id: 900000 + i,
+            run_attempt: 1,
+            name: `Workflow Run #${i}`,
+            conclusion: "failure",
+            head_branch: "dependabot/npm_and_yarn/mocha-10.7.0",
+            head_sha: sha,
+            html_url: `https://github.com/WORLD-OF-METARANG/contracts-sovereign-assets/actions/runs/${900000 + i}`,
+            updated_at: nowIso,
+          },
+        };
+        const tasks = [];
+        const req = await signGitHubRequest(workerMod, "https://router.metarang.com/", "workflow_run", `dep-storm-${i}`, wfPayload);
+        await workerMod.default.fetch(req, makeEnv(), { waitUntil(p) { tasks.push(p); } });
+        await Promise.all(tasks);
+      }
+      assert.equal(sent.length, 1, "Multiple failed workflow runs on same dependabot/* SHA must coalesce to strictly 1 card");
+
+      // Different bot branch (chore/auto-*) on new SHA sends 1 card and coalesces repeat run IDs on that SHA
+      for (let i = 1; i <= 3; i++) {
+        const autoPayload = {
+          action: "completed",
+          repository: { name: "task-hub", full_name: "WORLD-OF-METARANG/task-hub", owner: { login: "WORLD-OF-METARANG" } },
+          sender: { login: "world-of-metarang-governance-app[bot]" },
+          workflow_run: {
+            id: 910000 + i,
+            run_attempt: 1,
+            name: "MetaRang Unified Governance & CI",
+            conclusion: "failure",
+            head_branch: "chore/auto-rebuild-science-resume",
+            head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            html_url: `https://github.com/WORLD-OF-METARANG/task-hub/actions/runs/${910000 + i}`,
+            updated_at: nowIso,
+          },
+        };
+        const tasks = [];
+        const req = await signGitHubRequest(workerMod, "https://router.metarang.com/", "workflow_run", `auto-storm-${i}`, autoPayload);
+        await workerMod.default.fetch(req, makeEnv(), { waitUntil(p) { tasks.push(p); } });
+        await Promise.all(tasks);
+      }
+      assert.equal(sent.length, 2, "chore/auto-* storm on identical SHA must coalesce to 1 additional card");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("suppresses TH-04-QUEUED VETO pings to Git Manager when dependabot[bot] is queued behind another dependabot[bot] lockfile PR, while keeping real security VETOs active", async () => {
+    const workerMod = await import("../worker.js");
+    const origFetch = globalThis.fetch;
+    const sent = [];
+    const kvStore = new Map();
+
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes("tapi.bale.ai")) {
+        sent.push({ url: u, body: JSON.parse(init.body || "{}") });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: sent.length } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const env = {
+      GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+      BALE_BOT_TOKEN: "bot-token-1",
+      BALE_BOT_TOKEN_2: "bot-token-2",
+      BALE_BOT_TOKEN_3: "bot-token-3",
+      FALLBACK_DEV_CHAT_ID: "4769262518",
+      REPO_REGISTRY_KV: {
+        async get(k) { return kvStore.get(k) ?? null; },
+        async put(k, v) { kvStore.set(k, v); },
+        async delete(k) { kvStore.delete(k); },
+      },
+    };
+
+    try {
+      // 1. check_run TH-04-QUEUED VETO for dependabot[bot] lockfile queue -> SUPPRESSED (0 Bale messages)
+      const depQueuePayload = {
+        action: "completed",
+        repository: { name: "contracts-sovereign-assets", full_name: "WORLD-OF-METARANG/contracts-sovereign-assets", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "dependabot[bot]" },
+        check_run: {
+          id: 777001,
+          name: "governance-arbitration-quorum",
+          conclusion: "failure",
+          head_sha: "cccccccccccccccccccccccccccccccccccccccc",
+          html_url: "https://github.com/WORLD-OF-METARANG/contracts-sovereign-assets/pull/66",
+          pull_requests: [{ number: 66, head: { ref: "dependabot/npm_and_yarn/vitest-2.1.9" } }],
+          output: {
+            title: "VETO (4/5 approved, 1/5 veto) — MR-MAINT-DEPS-CONTRACTS-SOVEREIGN-ASSETS",
+            summary: "| `arbiter:task-hub` | ⛔ VETO | TH-04-QUEUED: Queued behind active Lease-Holder PR #37 on overlapping file(s): package-lock.json |",
+          },
+        },
+      };
+      const t1 = [];
+      const req1 = await signGitHubRequest(workerMod, "https://router.metarang.com/", "check_run", "dep-th04-queue-1", depQueuePayload);
+      await workerMod.default.fetch(req1, env, { waitUntil(p) { t1.push(p); } });
+      await Promise.all(t1);
+      assert.equal(sent.length, 0, "Dependabot TH-04-QUEUED lockfile VETO must be suppressed with 0 Git Manager pings");
+
+      // 2. RPC notifyArbitrationVerdict for dependabot[bot] queued behind dependabot[bot] -> SUPPRESSED
+      const rpc = new workerMod.BaleRouterRPC({}, env);
+      const rpcRes = await rpc.notifyArbitrationVerdict({
+        repo_slug: "contracts-sovereign-assets",
+        pr_number: 66,
+        pr_title: "build(deps): bump vitest",
+        pr_author: "dependabot[bot]",
+        pr_head_ref: "dependabot/npm_and_yarn/vitest-2.1.9",
+        lease_holder_author: "dependabot[bot]",
+        head_sha: "dddddddddddddddddddddddddddddddddddddddd",
+        verdict: "VETO",
+        approved_count: 4,
+        veto_count: 1,
+        veto_arbiters: ["arbiter:task-hub"],
+        reasons: ["TH-04-QUEUED: Queued behind active Lease-Holder PR #37 on overlapping file(s): package-lock.json."],
+      });
+      assert.equal(rpcRes.suppressed, true);
+      assert.equal(sent.length, 0);
+
+      // 3. Real security VETO on dependabot[bot] -> MUST still notify Git Manager
+      const secRes = await rpc.notifyArbitrationVerdict({
+        repo_slug: "contracts-sovereign-assets",
+        pr_number: 67,
+        pr_title: "build(deps): bump compromised-pkg",
+        pr_author: "dependabot[bot]",
+        pr_head_ref: "dependabot/npm_and_yarn/compromised-pkg",
+        head_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        verdict: "VETO",
+        approved_count: 4,
+        veto_count: 1,
+        veto_arbiters: ["arbiter:ci-actions"],
+        reasons: ["CI-05: Malicious postinstall hook detected."],
+      });
+      assert.equal(secRes.suppressed, undefined);
+      assert.ok(sent.length >= 1, "Non-TH04 security VETO on dependabot[bot] must still dispatch alert");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+
