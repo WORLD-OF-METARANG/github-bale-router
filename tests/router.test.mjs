@@ -2515,6 +2515,55 @@ describe("MR-PATH1-STEP4C: Bot-Branch Storm Coalescing & Dependabot TH-04-QUEUED
       globalThis.fetch = origFetch;
     }
   });
+
+  it("accepts signed negative total_xp for Remediation_Required contributors and renders unique tasks, PRs & KPI score (GAP-GOV-012)", async () => {
+    const workerMod = await import("../worker.js");
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    try {
+      const kv = createMemoryKV([]);
+      const env = {
+        REPO_REGISTRY_KV: kv,
+        XP_AWARD_HMAC_SECRET: TEST_XP_SECRET,
+        BALE_BOT_TOKEN_1: "t1",
+        FALLBACK_DEV_CHAT_ID: "4769262518",
+      };
+      const negPayload = {
+        ...buildSampleXpPayload(),
+        delivery_id: "gap-gov-012-neg-xp-1",
+        total_xp: -175.5,
+        unique_tasks_count: 14,
+        total_prs_count: 37,
+        kpi_type: "Hist-KPI",
+        kpi_score_100: 94.5,
+      };
+      const res = await workerMod.default.fetch(
+        await signXpRequest(workerMod, negPayload, TEST_XP_SECRET),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(res.status, 200, "Signed negative total_xp must NOT return HTTP 400");
+      assert.ok(sent.length >= 1);
+      const text = sent[0].body.text;
+      assert.ok(text.includes("-175.5 XP"), `Expected signed negative total_xp in card: ${text}`);
+      assert.ok(text.includes("✅ 14 تسک یکتا (37 پول‌ریکوئست)"), `Expected unique tasks & PRs line in card: ${text}`);
+      assert.ok(text.includes("📊 شاخص کیفیت: Hist-KPI: 94.5/100"), `Expected KPI line in card: ${text}`);
+
+      // Non-finite total_xp must still fail with HTTP 400
+      const nanRes = await workerMod.default.fetch(
+        await signXpRequest(workerMod, { ...buildSampleXpPayload(), delivery_id: "gap-gov-012-nan", total_xp: "not-a-number" }, TEST_XP_SECRET),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(nanRes.status, 400);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
 
 
