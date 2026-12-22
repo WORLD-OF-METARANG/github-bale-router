@@ -3571,7 +3571,9 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
     if (inFlightMap.has(fk)) {
       try {
         await inFlightMap.get(fk);
-      } catch {}
+      } catch (inFlightErr) {
+        console.warn("[media-dedup] in-flight await warning:", String(inFlightErr?.message || inFlightErr));
+      }
       return {
         ok: true,
         deduplicated: true,
@@ -3673,7 +3675,9 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
             }
           }
         }
-      } catch {}
+      } catch (queueLookupErr) {
+        console.warn("[media-queue] optional queue lookup skipped:", String(queueLookupErr?.message || queueLookupErr));
+      }
     }
 
     const resolvedCanonicalId = canonicalId || fallbackCanonicalId || `DISC-${discNum || "NEW"}`;
