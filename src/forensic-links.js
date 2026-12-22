@@ -7,51 +7,13 @@
  * (never bare `WORLD-OF-METARANG/audit-engine/...` strings).
  */
 
+import REPO_ROUTING_METADATA from "../schema/repo-routing-metadata.json" with { type: "json" };
+
 export const AUDIT_ENGINE_BLOB_BASE =
   "https://github.com/WORLD-OF-METARANG/audit-engine/blob/main";
 
 export const CANONICAL_DOSSIER_CATEGORY_BY_REPO = Object.freeze({
-  ".github": "devops-cybersecurity",
-  "admin-panel": "frontend-engineering",
-  "ai-mcp-server": "ai-mcp-graph",
-  "ai-npc-engine": "ai-mcp-graph",
-  "app-reactjs": "frontend-engineering",
-  "assets-3d-models": "3d-spatial-unity",
-  "audit-engine": "devops-cybersecurity",
-  "blockchain-abi": "blockchain-cryptography",
-  "ci-actions": "devops-cybersecurity",
-  "code-graph": "ai-mcp-graph",
-  "contracts-citizen-levels": "blockchain-cryptography",
-  "contracts-sovereign-assets": "blockchain-cryptography",
-  "core-algorithms": "architecture-topology",
-  "core-microservices": "backend-distributed",
-  "dao-governance": "blockchain-cryptography",
-  "defi-uniswap-liquidity": "blockchain-cryptography",
-  "executive-specs": "architecture-topology",
-  "faqhub-api": "backend-distributed",
-  "faqhub-web": "frontend-engineering",
-  "geo-maps": "3d-spatial-unity",
-  "github-bale-router": "devops-cybersecurity",
-  "i18n-engine": "ui-ux-design-systems",
-  "map-api": "3d-spatial-unity",
-  "map-web": "3d-spatial-unity",
-  "metarang-media": "ai-mcp-graph",
-  "multiverse-foundation": "ai-mcp-graph",
-  "repo-topology": "architecture-topology",
-  "security-http3-api": "devops-cybersecurity",
-  "shared-contracts": "architecture-topology",
-  "shared-sdk": "frontend-engineering",
-  "shop-3d-api": "backend-distributed",
-  "shop-3d-web": "frontend-engineering",
-  "sso-core": "backend-distributed",
-  "sso-web": "frontend-engineering",
-  "task-hub": "architecture-topology",
-  "token-psc": "blockchain-cryptography",
-  "token-psd": "blockchain-cryptography",
-  "ui-ux": "ui-ux-design-systems",
-  "web-nextjs": "frontend-engineering",
-  "world-3d-client": "3d-spatial-unity",
-  "world-3d-server": "3d-spatial-unity",
+  ...(REPO_ROUTING_METADATA?.dossier_category_by_repo || {}),
 });
 
 export function resolveCanonicalDossierUrl(repoSlug = "", fallbackCategory = "") {

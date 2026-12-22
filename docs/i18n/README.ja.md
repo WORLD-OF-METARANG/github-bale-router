@@ -8,7 +8,7 @@
   <meta itemprop="inLanguage" content="ja-JP" />
 </div>
 
-![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![40-Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
+![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![Org Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
 
 **公式言語 (7/7):** [English](../../README.md) · [فارسی](README.fa.md) · [العربية](README.ar.md) · [Русский](README.ru.md) · [简体中文](README.zh.md) · [Türkçe](README.tr.md) · [日本語](README.ja.md)
 
@@ -54,7 +54,7 @@
 ```mermaid
 flowchart LR
     subgraph Producers["Upstream Event & RPC Producers"]
-        GH["GitHub Org Webhooks\n(40 WORLD-OF-METARANG Repos)"]
+        GH["GitHub Org Webhooks\n(Active WORLD-OF-METARANG Repos · 41)"]
         TH["task-hub Worker\n(Service Binding -> BaleRouterRPC)"]
         AE["audit-engine\n(Plane B Probes & Escalations)"]
     end
@@ -263,7 +263,7 @@ npx wrangler deploy
 | **`SEC-BR-01`** | **重大** | `worker.js:193-195,1472-1519` | 未認証の `GET /?test=1&chat_id=<id>&bot=<1\|2\|3>` により匿名リクエストから 3ボット送信、AI クォータ消費、`sample_kv_lookup` 閲覧が可能。 | `MR-BR-01-LOCK-TEST-ENDPOINT`（**P0**） |
 | **`SEC-BR-02`** | **高** | `worker.js:223-228` | フェイルオープン HMAC 検証：`GITHUB_WEBHOOK_SECRET` が空の場合に `500`/`401` で拒否せず署名検証をスキップ。 | `MR-BR-02-FAIL-CLOSED-HMAC`（**P0**） |
 | **`SEC-BR-03`** | **高** | `worker.js:82-89,1433-1436` | 非定数時間比較（`Array.includes()` / `!==`）および `GITHUB_WEBHOOK_SECRET` の監査読み取り流用。 | `MR-BR-02-FAIL-CLOSED-HMAC`（**P0**） |
-| **`SEC-BR-04`** | **高** | `kv-seed.json` | 旧 `repo:security-gate` を残しつつ `repo:audit-engine`（`REPO-040`）が欠落し、40リポジトリ KV パリティから逸脱。 | `MR-BR-03-KV-40REPO-PARITY`（**P1**） |
+| **`SEC-BR-04`** | **高** | `kv-seed.json` | 旧 `repo:security-gate` を残しつつ `repo:audit-engine`（`REPO-040`）が欠落し、全アクティブ・リポジトリ（41） KV パリティから逸脱。 | `MR-BR-03-KV-40REPO-PARITY`（**P1**） |
 | **`SEC-BR-05`** | **中** | `worker.js:161-251` | `request.text()` / `JSON.parse()` 実行前のレート制限およびペイロードサイズ上限が未実装。 | `MR-BR-04-MODULARIZE-WORKER`（**P1**） |
 
 ロードマップではさらに、モノリシックな `worker.js` のモジュール分割（`PERF-BR-01` -> `MR-BR-04-MODULARIZE-WORKER`）、単一キー `bale_recent_receipts` 更新のシャーディング（`PERF-BR-02` -> `MR-BR-05-RECEIPT-SHARDING`）、および `wrangler` バージョン固定（`DEBT-BR-01`）を追跡しています。
@@ -285,7 +285,7 @@ npx wrangler deploy
 | :--- | :--- | :--- |
 | [`audit-engine`](https://github.com/WORLD-OF-METARANG/audit-engine) | `catalog/devops-cybersecurity/github-bale-router/FORENSIC_DOSSIER.md` | 408 シグナル監査、Plane B プローブ、ライブ SVG バッジ生成。 |
 | [`code-graph`](https://github.com/WORLD-OF-METARANG/code-graph) | `snapshots/repos/github-bale-router.symbols.json` | 35 シンボル AST スナップショットと影響範囲グラフ。 |
-| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` および `agents-guides/github-bale-router.GEMINI.md` | `kv-seed.json` に反映される 40 リポジトリ公式トポロジー台帳。 |
+| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` および `agents-guides/github-bale-router.GEMINI.md` | `kv-seed.json` に反映される 全アクティブ・リポジトリ（41）公式トポロジー台帳。 |
 | [`task-hub`](https://github.com/WORLD-OF-METARANG/task-hub) | マスター課題および `BaleRouterRPC` ファンアウト Worker | `Task-UID` ガバナンスと XP 帰属の単一窓口。 |
 | [`ci-actions`](https://github.com/WORLD-OF-METARANG/ci-actions) | `@v2` 再利用ワークフローと `configs/gate-status.json` | 4段階ゼロオーバーライド品質ゲートおよび Kill-Switch 発生源。 |
 | [`metarang-media`](https://github.com/WORLD-OF-METARANG/metarang-media) | ディスカッションおよび 22 列 `Discussions_Queue` | 翻訳済み 22 列メディアブリーフの上流ソース。 |

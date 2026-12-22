@@ -8,7 +8,7 @@
   <meta itemprop="inLanguage" content="ru-RU" />
 </div>
 
-![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![40-Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
+![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![Org Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
 
 **Официальные языки (7/7):** [English](../../README.md) · [فارسی](README.fa.md) · [العربية](README.ar.md) · [Русский](README.ru.md) · [简体中文](README.zh.md) · [Türkçe](README.tr.md) · [日本語](README.ja.md)
 
@@ -54,7 +54,7 @@
 ```mermaid
 flowchart LR
     subgraph Producers["Upstream Event & RPC Producers"]
-        GH["GitHub Org Webhooks\n(40 WORLD-OF-METARANG Repos)"]
+        GH["GitHub Org Webhooks\n(Active WORLD-OF-METARANG Repos · 41)"]
         TH["task-hub Worker\n(Service Binding -> BaleRouterRPC)"]
         AE["audit-engine\n(Plane B Probes & Escalations)"]
     end

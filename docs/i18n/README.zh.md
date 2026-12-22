@@ -8,7 +8,7 @@
   <meta itemprop="inLanguage" content="zh-CN" />
 </div>
 
-![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![40-Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
+![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![Org Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
 
 **官方语言 (7/7):** [English](../../README.md) · [فارسی](README.fa.md) · [العربية](README.ar.md) · [Русский](README.ru.md) · [简体中文](README.zh.md) · [Türkçe](README.tr.md) · [日本語](README.ja.md)
 
@@ -54,7 +54,7 @@
 ```mermaid
 flowchart LR
     subgraph Producers["Upstream Event & RPC Producers"]
-        GH["GitHub Org Webhooks\n(40 WORLD-OF-METARANG Repos)"]
+        GH["GitHub Org Webhooks\n(Active WORLD-OF-METARANG Repos · 41)"]
         TH["task-hub Worker\n(Service Binding -> BaleRouterRPC)"]
         AE["audit-engine\n(Plane B Probes & Escalations)"]
     end
@@ -263,7 +263,7 @@ npx wrangler deploy
 | **`SEC-BR-01`** | **严重** | `worker.js:193-195,1472-1519` | 未鉴权的 `GET /?test=1&chat_id=<id>&bot=<1\|2\|3>` 允许匿名触发三机器人发信、消耗 AI 额度并泄露 `sample_kv_lookup`。 | `MR-BR-01-LOCK-TEST-ENDPOINT`（**P0**） |
 | **`SEC-BR-02`** | **高危** | `worker.js:223-228` | HMAC 失效开放：当 `GITHUB_WEBHOOK_SECRET` 为空时直接跳过签名验证，而非失效关闭返回 `500`/`401`。 | `MR-BR-02-FAIL-CLOSED-HMAC`（**P0**） |
 | **`SEC-BR-03`** | **高危** | `worker.js:82-89,1433-1436` | 使用非常量时间比较（`Array.includes()` / `!==`），且接受 `GITHUB_WEBHOOK_SECRET` 用于审计读取。 | `MR-BR-02-FAIL-CLOSED-HMAC`（**P0**） |
-| **`SEC-BR-04`** | **高危** | `kv-seed.json` | 缺少 `repo:audit-engine`（`REPO-040`）却保留旧键 `repo:security-gate`，偏离 40 仓库 KV 一致性约束。 | `MR-BR-03-KV-40REPO-PARITY`（**P1**） |
+| **`SEC-BR-04`** | **高危** | `kv-seed.json` | 缺少 `repo:audit-engine`（`REPO-040`）却保留旧键 `repo:security-gate`，偏离 活跃仓库（41 个） KV 一致性约束。 | `MR-BR-03-KV-40REPO-PARITY`（**P1**） |
 | **`SEC-BR-05`** | **中危** | `worker.js:161-251` | 在 `request.text()` / `JSON.parse()` 前缺少入站限流与请求体字节上限。 | `MR-BR-04-MODULARIZE-WORKER`（**P1**） |
 
 技术债路线图同步跟踪拆分单体 `worker.js`（`PERF-BR-01` -> `MR-BR-04-MODULARIZE-WORKER`）、分片改造单键 `bale_recent_receipts` 读写（`PERF-BR-02` -> `MR-BR-05-RECEIPT-SHARDING`）及锁定 `wrangler` 版本（`DEBT-BR-01`）。
@@ -285,7 +285,7 @@ npx wrangler deploy
 | :--- | :--- | :--- |
 | [`audit-engine`](https://github.com/WORLD-OF-METARANG/audit-engine) | `catalog/devops-cybersecurity/github-bale-router/FORENSIC_DOSSIER.md` | 408 信号法证审计、Plane B 探针与实时 SVG 徽章。 |
 | [`code-graph`](https://github.com/WORLD-OF-METARANG/code-graph) | `snapshots/repos/github-bale-router.symbols.json` | 35 符号 AST 快照与跨仓库爆炸半径图。 |
-| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` 与 `agents-guides/github-bale-router.GEMINI.md` | 映射至 `kv-seed.json` 的 40 仓库权威拓扑注册表。 |
+| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` 与 `agents-guides/github-bale-router.GEMINI.md` | 映射至 `kv-seed.json` 的 活跃仓库（41 个）权威拓扑注册表。 |
 | [`task-hub`](https://github.com/WORLD-OF-METARANG/task-hub) | 主议题与 `BaleRouterRPC` 分发 Worker | `Task-UID` 治理与 XP 归因单一入口。 |
 | [`ci-actions`](https://github.com/WORLD-OF-METARANG/ci-actions) | `@v2` 可复用工作流与 `configs/gate-status.json` | 四重零妥协门禁引擎与 Kill-Switch 事件源。 |
 | [`metarang-media`](https://github.com/WORLD-OF-METARANG/metarang-media) | 讨论区与 22 列 `Discussions_Queue` | 22 列可执行媒体简报的上游数据源。 |

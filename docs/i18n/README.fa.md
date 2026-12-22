@@ -7,7 +7,7 @@
   <meta itemprop="version" content="AUDIT-v2026.12.19-R3" />
   <meta itemprop="inLanguage" content="fa-IR" />
 
-![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![40-Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
+![Audit Version](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-audit-version.svg) ![Org Repo Readiness](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-stability.svg) ![8 Operational Flows](https://raw.githubusercontent.com/WORLD-OF-METARANG/audit-engine/main/badges/org-operational-flows.svg)
 
 **زبان‌های رسمی (7/7):** [English](../../README.md) · [فارسی](README.fa.md) · [العربية](README.ar.md) · [Русский](README.ru.md) · [简体中文](README.zh.md) · [Türkçe](README.tr.md) · [日本語](README.ja.md)
 
@@ -53,7 +53,7 @@
 ```mermaid
 flowchart LR
     subgraph Producers["Upstream Event & RPC Producers"]
-        GH["GitHub Org Webhooks\n(40 WORLD-OF-METARANG Repos)"]
+        GH["GitHub Org Webhooks\n(Active WORLD-OF-METARANG Repos · 41)"]
         TH["task-hub Worker\n(Service Binding -> BaleRouterRPC)"]
         AE["audit-engine\n(Plane B Probes & Escalations)"]
     end
@@ -262,7 +262,7 @@ npx wrangler deploy
 | **`SEC-BR-01`** | **بحرانی** | `worker.js:193-195,1472-1519` | نقطه پایانی بدون احراز هویت `GET /?test=1&chat_id=<id>&bot=<1\|2\|3>` امکان ارسال پیام بله، مصرف سهمیه AI و افشای `sample_kv_lookup` را به کاربر ناشناس می‌دهد. | `MR-BR-01-LOCK-TEST-ENDPOINT` (**P0**) |
 | **`SEC-BR-02`** | **بالا** | `worker.js:223-228` | بررسی باز-به-خطای HMAC: در نبود `GITHUB_WEBHOOK_SECRET` به جای رد درخواست (`500`/`401`)، بررسی امضا کاملاً رد می‌شود. | `MR-BR-02-FAIL-CLOSED-HMAC` (**P0**) |
 | **`SEC-BR-03`** | **بالا** | `worker.js:82-89,1433-1436` | مقایسه غیردرزمان‌ثابت (`Array.includes()` / `!==`) و استفاده مشترک از `GITHUB_WEBHOOK_SECRET` برای خواندن گزارش‌های ممیزی. | `MR-BR-02-FAIL-CLOSED-HMAC` (**P0**) |
-| **`SEC-BR-04`** | **بالا** | `kv-seed.json` | نبود `repo:audit-engine` (`REPO-040`) هم‌زمان با حفظ `repo:security-gate` قدیمی و نقض برابری ۴۰ مخزنی در KV. | `MR-BR-03-KV-40REPO-PARITY` (**P1**) |
+| **`SEC-BR-04`** | **بالا** | `kv-seed.json` | نبود `repo:audit-engine` (`REPO-040`) هم‌زمان با حفظ `repo:security-gate` قدیمی و نقض برابری مخازن فعال (۴۱ مخزن با مدیریت پویا)ی در KV. | `MR-BR-03-KV-40REPO-PARITY` (**P1**) |
 | **`SEC-BR-05`** | **متوسط** | `worker.js:161-251` | نبود محدودیت نرخ درخواست (Rate Limit) و سقف اندازه بدنه پیش از `request.text()` و `JSON.parse()`. | `MR-BR-04-MODULARIZE-WORKER` (**P1**) |
 
 اقلام بدهی فنی در نقشه راه نیز شامل ماژولارسازی فایل یکپارچه `worker.js` (`PERF-BR-01` -> `MR-BR-04-MODULARIZE-WORKER`)، شاردینگ کلید تک‌نقطه‌ای `bale_recent_receipts` (`PERF-BR-02` -> `MR-BR-05-RECEIPT-SHARDING`) و پین نسخه `wrangler` (`DEBT-BR-01`) است.
@@ -284,7 +284,7 @@ npx wrangler deploy
 | :--- | :--- | :--- |
 | [`audit-engine`](https://github.com/WORLD-OF-METARANG/audit-engine) | `catalog/devops-cybersecurity/github-bale-router/FORENSIC_DOSSIER.md` | ممیزی ۴۰۸ سیگنالی، کاوشگرهای صفحه B و تولید نشان‌های زنده SVG. |
 | [`code-graph`](https://github.com/WORLD-OF-METARANG/code-graph) | `snapshots/repos/github-bale-router.symbols.json` | اسنپ‌شات ۳۵ نمادی AST و گراف شعاع انفجار بین‌مخزنی. |
-| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` و `agents-guides/github-bale-router.GEMINI.md` | رجیستری مرجع ۴۰ مخزنی منعکس‌شده در `kv-seed.json`. |
+| [`repo-topology`](https://github.com/WORLD-OF-METARANG/repo-topology) | `topology/repos.json` و `agents-guides/github-bale-router.GEMINI.md` | رجیستری مرجع مخازن فعال (۴۱ مخزن با مدیریت پویا)ی منعکس‌شده در `kv-seed.json`. |
 | [`task-hub`](https://github.com/WORLD-OF-METARANG/task-hub) | ایشوهای مادر و ورکر توزیع `BaleRouterRPC` | نقطه ورود واحد حاکمیت `Task-UID` و ثبت امتیاز XP. |
 | [`ci-actions`](https://github.com/WORLD-OF-METARANG/ci-actions) | ورک‌فلوهای `@v2` و `configs/gate-status.json` | موتور چهاردروازه‌ای بدون استثنا و تولیدکننده رویداد Kill-Switch. |
 | [`metarang-media`](https://github.com/WORLD-OF-METARANG/metarang-media) | گفتگوها و شیت ۲۲ ستونی `Discussions_Queue` | منبع تولید کارت‌های عملیاتی ۲۲ ستونی رسانه. |

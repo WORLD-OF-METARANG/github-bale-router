@@ -20,6 +20,7 @@
 
 import { createSafeKV } from "./safe-kv.js";
 import KV_SEED_FALLBACK from "../kv-seed.json" with { type: "json" };
+import REPO_ROUTING_METADATA from "../schema/repo-routing-metadata.json" with { type: "json" };
 
 export const BALE_API_BASE = "https://tapi.bale.ai/bot";
 export const GROUP_SUB_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes isolate cache
@@ -50,54 +51,19 @@ export const SCIENCE_BRANCH_CATALOG = Object.freeze([
   { slug: "governance-task-ledger", labelFa: "حاکمیت، معماری و رسانه", shortFa: "حاکمیت و رسانه" },
 ]);
 
-export const REPO_SCIENCE_BRANCH_MAP = Object.freeze({
-  "web-nextjs": "frontend-engineering",
-  "app-reactjs": "frontend-engineering",
-  "sso-web": "frontend-engineering",
-  "faqhub-web": "frontend-engineering",
-  "map-web": "frontend-engineering",
-  "shop-3d-web": "frontend-engineering",
-  "admin-panel": "frontend-engineering",
-  "shared-sdk": "frontend-engineering",
-  "ui-ux": "ui-ux-design-systems",
-  "i18n-engine": "ui-ux-design-systems",
-  "core-microservices": "backend-distributed",
-  "sso-core": "backend-distributed",
-  "faqhub-api": "backend-distributed",
-  "map-api": "backend-distributed",
-  "shop-3d-api": "backend-distributed",
-  "shared-contracts": "backend-distributed",
-  "world-3d-client": "3d-spatial-unity",
-  "world-3d-server": "3d-spatial-unity",
-  "assets-3d-models": "3d-spatial-unity",
-  "geo-maps": "3d-spatial-unity",
-  "token-psc": "blockchain-cryptography",
-  "token-psd": "blockchain-cryptography",
-  "defi-uniswap-liquidity": "blockchain-cryptography",
-  "contracts-citizen-levels": "blockchain-cryptography",
-  "contracts-sovereign-assets": "blockchain-cryptography",
-  "blockchain-abi": "blockchain-cryptography",
-  "dao-governance": "blockchain-cryptography",
-  "ai-mcp-server": "ai-agents-mcp",
-  "ai-npc-engine": "ai-agents-mcp",
-  "code-graph": "ai-agents-mcp",
-  "ci-actions": "devops-cybersecurity",
-  "security-http3-api": "devops-cybersecurity",
-  "github-bale-router": "devops-cybersecurity",
-  "audit-engine": "devops-cybersecurity",
-  ".github": "devops-cybersecurity",
-  "task-hub": "governance-task-ledger",
-  "repo-topology": "governance-task-ledger",
-  "core-algorithms": "governance-task-ledger",
-  "executive-specs": "governance-task-ledger",
-  "metarang-media": "governance-task-ledger",
-});
-
 export const ALL_BUNDLED_REPOS = Object.freeze(
   Object.keys(KV_SEED_FALLBACK)
     .filter((k) => k.startsWith("repo:") && !KV_SEED_FALLBACK[k]?.alias_of)
     .map((k) => k.slice(5))
     .sort()
+);
+
+export const REPO_SCIENCE_BRANCH_MAP = Object.freeze(
+  Object.fromEntries(
+    ALL_BUNDLED_REPOS
+      .filter((slug) => Boolean(REPO_ROUTING_METADATA?.science_branch_by_repo?.[slug]))
+      .map((slug) => [slug, REPO_ROUTING_METADATA.science_branch_by_repo[slug]])
+  )
 );
 
 export const EVENT_TYPE_CATALOG = Object.freeze([
