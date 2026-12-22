@@ -2435,13 +2435,30 @@ function validateAndNormalizeXpPayload(rawPayload, deliveryIdHeader = "") {
   const xpAwarded = Number(rawPayload.xp_awarded ?? rawPayload.final_score);
   if (!Number.isFinite(xpAwarded) || xpAwarded < 0) errors.push("xp_awarded must be a non-negative number");
 
-  const totalXp = Number(rawPayload.total_xp);
-  if (!Number.isFinite(totalXp) || totalXp < 0) errors.push("total_xp must be a non-negative number");
+  const totalXpRaw = rawPayload.total_xp;
+  const totalXp = (totalXpRaw === undefined || totalXpRaw === null || String(totalXpRaw).trim() === "")
+    ? Number.NaN
+    : Number(totalXpRaw);
+  if (!Number.isFinite(totalXp)) errors.push("total_xp must be a finite number");
 
   const deliveredRaw = Number(rawPayload.delivered_tasks_count);
   if (!Number.isInteger(deliveredRaw) || deliveredRaw < 0) {
     errors.push("delivered_tasks_count must be a non-negative integer");
   }
+
+  const uniqueTasksRaw = rawPayload.unique_tasks_count;
+  const uniqueTasksCount = (uniqueTasksRaw !== undefined && uniqueTasksRaw !== null && String(uniqueTasksRaw).trim() !== "" && Number.isInteger(Number(uniqueTasksRaw)) && Number(uniqueTasksRaw) >= 0)
+    ? Number(uniqueTasksRaw)
+    : null;
+  const totalPrsRaw = rawPayload.total_prs_count;
+  const totalPrsCount = (totalPrsRaw !== undefined && totalPrsRaw !== null && String(totalPrsRaw).trim() !== "" && Number.isInteger(Number(totalPrsRaw)) && Number(totalPrsRaw) >= 0)
+    ? Number(totalPrsRaw)
+    : null;
+  const kpiType = cleanSnippet(String(rawPayload.kpi_type || ""), 64);
+  const kpiScoreRaw = rawPayload.kpi_score_100;
+  const kpiScore100 = (kpiScoreRaw !== undefined && kpiScoreRaw !== null && String(kpiScoreRaw).trim() !== "" && Number.isFinite(Number(kpiScoreRaw)))
+    ? Math.round(Number(kpiScoreRaw) * 10) / 10
+    : null;
 
   const githubLogin = String(rawPayload.github_login || rawPayload.github_handle || rawPayload.github || "")
     .replace(/^@/, "")
@@ -2517,6 +2534,10 @@ function validateAndNormalizeXpPayload(rawPayload, deliveryIdHeader = "") {
       xp_to_next_level: Math.round(xpToNextLevel * 10) / 10,
       progress_ratio: progressRatio,
       delivered_tasks_count: deliveredRaw,
+      unique_tasks_count: uniqueTasksCount,
+      total_prs_count: totalPrsCount,
+      kpi_type: kpiType,
+      kpi_score_100: kpiScore100,
       science_branch: scienceBranch,
       science_branch_fa: String(rawPayload.science_branch_fa || branchMeta.fa),
       science_branch_en: String(rawPayload.science_branch_en || branchMeta.en),
@@ -2552,12 +2573,22 @@ function formatXpAwardCard(payload, repoConfig = {}, nowDate = new Date()) {
     `🎖 سطح، نشان تخصصی و رتبه سازمانی: ${payload.developer_level} | رتبه #${payload.leaderboard_rank} از ${payload.total_contributors}`,
     `📈 پیشرفت تا سطح بعدی: ${progressBar} (${progressPct}٪ — ${nextTierProgressText})`,
     `📦 کل تسک‌های تحویل‌شده فرد: ${payload.delivered_tasks_count} تسک`,
+  ];
+
+  if (payload.unique_tasks_count !== null && payload.unique_tasks_count !== undefined && payload.total_prs_count !== null && payload.total_prs_count !== undefined) {
+    lines.push(`✅ ${payload.unique_tasks_count} تسک یکتا (${payload.total_prs_count} پول‌ریکوئست)`);
+  }
+  if (payload.kpi_type && payload.kpi_score_100 !== null && payload.kpi_score_100 !== undefined) {
+    lines.push(`📊 شاخص کیفیت: ${payload.kpi_type}: ${payload.kpi_score_100}/100`);
+  }
+
+  lines.push(
     `🔬 شاخه علمی و امتیاز تخصصی شاخه: ${payload.science_branch_fa} (${payload.science_branch_en}) — ${formatXpNumber(payload.branch_xp)} XP`,
     `━━━━━━━━━━━━━━━━━━━━`,
     `📘 لینک مستقیم رزومه ثبت‌شده توسعه‌دهنده: ${payload.resume_url}`,
     `🔗 لینک مستقیم PR/ایشو: ${payload.pr_or_issue_url}`,
     `🕒 زمان ثبت: ${timeFa}`
-  ];
+  );
 
   return lines.join("\n");
 }
