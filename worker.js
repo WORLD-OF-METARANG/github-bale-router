@@ -565,6 +565,12 @@ export default {
       return handleMediaPackageWebhook(request, env);
     }
 
+    // 3d. Authenticated Zero-KV Bilingual Google Sheets Sync Health Diagnostic Endpoint (MR-PATH1-STEP3)
+    // POST /api/sheets-health (Header: X-MetaRang-Signature-256 or Authorization: Bearer <ADMIN_SYNC_TOKEN|WORKER_API_KEY>)
+    if (request.method === "POST" && url.pathname === "/api/sheets-health") {
+      return handleSheetsHealthWebhook(request, env);
+    }
+
     // 4. GitHub Organization Webhook Endpoint
     if (request.method !== "POST") {
       return jsonResponse({ status: "ok", service: "WORLD-OF-METARANG GitHub-to-Bale Router v2.4.0", safe_kv: createSafeKV(env).getStatus() }, 200);
@@ -3724,6 +3730,148 @@ async function handleMediaPackageWebhook(request, env) {
     deliveryId: deliveryIdHeader || undefined,
   });
   return jsonResponse(result, result.ok ? 200 : 502);
+}
+
+const SHEETS_HEALTH_DEDUP_TTL_SEC = 600;
+
+function buildSheetsHealthDiagnosticCard(payload = {}) {
+  const status = String(payload.status || "ERROR").trim().toUpperCase();
+  const source = String(payload.source || "apps-script-sheets-sync").trim();
+  const manifestSha = String(payload.manifest_sha || payload.commit_sha || "").trim().slice(0, 12);
+  const sheetUrl = String(payload.sheet_url || "").trim();
+  const failedTabs = Array.isArray(payload.failed_tabs) ? payload.failed_tabs : [];
+  const totalTabs = Number(payload.total_tabs || failedTabs.length || 0);
+  const okTabs = Number(payload.ok_tabs || Math.max(0, totalTabs - failedTabs.length));
+  const summaryEn = String(payload.message_en || payload.error || "Google Sheets master sync reported failure diagnostics.").trim();
+  const summaryFa = String(payload.message_fa || "همگام‌سازی خودکار گوگل‌شیت مرکزی با خطا مواجه شد و نیاز به بررسی دارد.").trim();
+
+  const badge =
+    status === "OK" || status === "RECOVERED"
+      ? "✅ بازیابی سلامت گوگل‌شیت | Google Sheets Sync Recovered"
+      : status === "DEGRADED"
+        ? "⚠️ هشدار افت سلامت گوگل‌شیت | Google Sheets Sync Degraded"
+        : "🚨 خطای همگام‌سازی گوگل‌شیت | Google Sheets Sync Failure";
+
+  const lines = [
+    badge,
+    `📦 منبع / Source: ${source}${manifestSha ? ` (${manifestSha})` : ""}`,
+    `📊 وضعیت تب‌ها / Tabs: ${okTabs}/${totalTabs || failedTabs.length} OK · ${failedTabs.length} Failed`,
+    `🇮🇷 شرح (FA): ${summaryFa}`,
+    `🌐 Details (EN): ${summaryEn}`,
+  ];
+
+  for (const ft of failedTabs.slice(0, 8)) {
+    const tName = String(ft?.tab || ft?.tab_id || ft?.name || "unknown_tab").trim();
+    const tErr = String(ft?.error || ft?.reason || "unknown error").trim().slice(0, 180);
+    lines.push(`• [${tName}] ${tErr}`);
+  }
+  if (sheetUrl && /^https:\/\/docs\.google\.com\/spreadsheets\//i.test(sheetUrl)) {
+    lines.push(`🔗 شیت مرکزی / Master Sheet: ${sheetUrl}`);
+  }
+  lines.push("🛠️ اقدام: اجرای مجدد authorizeServiceAccountAndLockAllTabs() یا بررسی لاگ sync-master-google-sheet.yml");
+  return lines.join("\n");
+}
+
+async function handleSheetsHealthWebhook(request, env) {
+  const signatureHeader = request.headers.get("X-MetaRang-Signature-256") || "";
+  const rawBody = await request.text();
+
+  if (signatureHeader) {
+    const hmacSecret = String(
+      (env && (env.SHEETS_HEALTH_HMAC_SECRET || env.XP_AWARD_HMAC_SECRET || env.XP_NOTIFY_HMAC_SECRET || env.GITHUB_WEBHOOK_SECRET)) || ""
+    ).trim();
+    if (!hmacSecret) {
+      return jsonResponse({ ok: false, error: "SHEETS_HEALTH_HMAC_SECRET_NOT_CONFIGURED" }, 503);
+    }
+    const timestampHeader = (request.headers.get("X-MetaRang-Timestamp") || "").trim();
+    let signingInput = rawBody;
+    if (timestampHeader) {
+      const tsSec = Number(timestampHeader);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > XP_AWARD_TIMESTAMP_SKEW_SEC) {
+        return jsonResponse({ ok: false, error: "INVALID_OR_EXPIRED_TIMESTAMP" }, 401);
+      }
+      signingInput = `${timestampHeader}.${rawBody}`;
+    }
+    const valid = await verifyGitHubSignature(signingInput, signatureHeader, hmacSecret);
+    if (!valid) {
+      return jsonResponse({ ok: false, error: "INVALID_HMAC_SIGNATURE" }, 401);
+    }
+  } else {
+    const adminAuth = await isAuthorizedAdminRequest(request, env);
+    const auditAuth = adminAuth.ok ? true : await isAuthorizedAuditRequest(request, env);
+    if (!adminAuth.ok && !auditAuth) {
+      return jsonResponse({ ok: false, error: adminAuth.error || "UNAUTHORIZED_SHEETS_HEALTH" }, adminAuth.status || 401);
+    }
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return jsonResponse({ ok: false, error: "INVALID_JSON_PAYLOAD" }, 400);
+  }
+  if (!payload || typeof payload !== "object") {
+    return jsonResponse({ ok: false, error: "INVALID_SHEETS_HEALTH_PAYLOAD" }, 400);
+  }
+
+  const status = String(payload.status || "ERROR").trim().toUpperCase();
+  const source = String(payload.source || "apps-script-sheets-sync").trim();
+  const failedTabs = Array.isArray(payload.failed_tabs) ? payload.failed_tabs : [];
+  const failedSig = failedTabs
+    .map((f) => `${String(f?.tab || f?.tab_id || "tab")}:${String(f?.code || f?.error || "").slice(0, 48)}`)
+    .sort()
+    .join("|");
+  const dedupRaw = String(payload.dedup_key || `${source}:${status}:${failedSig || String(payload.error || "").slice(0, 64)}`);
+  const dedupKey = `sheets_health:${computeSemanticBaleHash("sheets-health", dedupRaw)}`;
+  const ttlSec = Math.max(60, Math.min(3600, Number(payload.dedup_ttl_sec || SHEETS_HEALTH_DEDUP_TTL_SEC)));
+
+  // Zero-KV deduplication: ephemeral isolate LRU + Cloudflare Cache API (`caches.default`) ONLY (0 KV writes)
+  const existingLock = await ephemeralCacheGet(dedupKey, env);
+  if (existingLock === "1") {
+    return jsonResponse({
+      ok: true,
+      deduplicated: true,
+      sent: 0,
+      kv_writes: 0,
+      dedup_key: dedupKey,
+      status,
+    }, 200);
+  }
+  await ephemeralCachePut(dedupKey, "1", ttlSec, env);
+
+  const hubCfg = await resolveRepoConfig("task-hub", env);
+  const targetChatId = String(payload.chat_id_override || hubCfg.team_chat_id || INFRA_AUDIT_GROUP_ID).trim();
+  const cardText = buildSheetsHealthDiagnosticCard(payload);
+  const deliveryId = String(request.headers.get("X-MetaRang-Delivery-Id") || `sheets-health-${Date.now()}`);
+
+  const sendRes = await sendWithThreeBotPool(targetChatId, cardText, env, {
+    repoName: "task-hub",
+    eventType: "sheets_health",
+    deliveryId,
+  });
+
+  if (!sendRes || !sendRes.ok) {
+    await ephemeralCacheDelete(dedupKey, env);
+    return jsonResponse({
+      ok: false,
+      deduplicated: false,
+      sent: 0,
+      kv_writes: 0,
+      error: "BALE_SHEETS_HEALTH_DELIVERY_FAILED",
+      chat_id: targetChatId,
+    }, 502);
+  }
+
+  return jsonResponse({
+    ok: true,
+    deduplicated: Boolean(sendRes.deduplicated),
+    sent: sendRes.deduplicated ? 0 : 1,
+    kv_writes: 0,
+    dedup_key: dedupKey,
+    chat_id: targetChatId,
+    status,
+  }, 200);
 }
 
 function firstLine(str) {
