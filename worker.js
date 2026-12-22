@@ -52,7 +52,7 @@ function getIsolateRouterState(envObj) {
   };
 }
 
-const EPHEMERAL_CACHE_ORIGIN = "https://ephemeral-cache.metarang.internal/v1/";
+const EPHEMERAL_CACHE_ORIGIN = "https://cache.metarang.com/__ephemeral__/v1/";
 const EPHEMERAL_LRU_MAX_KEYS = 2000;
 
 if (!(globalThis.__METARANG_EPHEMERAL_LRU instanceof Map)) {
@@ -236,6 +236,8 @@ const ENV_KV_XP_LOCKS = new WeakMap();
 const MEDIA_PKG_IDEMPOTENCY_TTL_SEC = 604800; // 7 days
 const PROD_ISOLATE_MEDIA_LOCKS = new Map();
 const ENV_KV_MEDIA_LOCKS = new WeakMap();
+const PROD_ISOLATE_MEDIA_INFLIGHT = new Map();
+const ENV_KV_MEDIA_INFLIGHT = new WeakMap();
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 import KV_SEED_FALLBACK from "./kv-seed.json" with { type: "json" };
@@ -302,6 +304,21 @@ function getMediaDedupLockMap(envObj) {
     if (!m) {
       m = new Map();
       ENV_KV_MEDIA_LOCKS.set(envObj.REPO_REGISTRY_KV, m);
+    }
+    return m;
+  }
+  return new Map();
+}
+
+function getMediaInFlightLockMap(envObj) {
+  if (!isMockTestEnv(envObj)) {
+    return PROD_ISOLATE_MEDIA_INFLIGHT;
+  }
+  if (envObj && envObj.REPO_REGISTRY_KV && typeof envObj.REPO_REGISTRY_KV === "object") {
+    let m = ENV_KV_MEDIA_INFLIGHT.get(envObj.REPO_REGISTRY_KV);
+    if (!m) {
+      m = new Map();
+      ENV_KV_MEDIA_INFLIGHT.set(envObj.REPO_REGISTRY_KV, m);
     }
     return m;
   }
@@ -1356,7 +1373,7 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
             chat_id_override: teamChatId,
           },
           env,
-          { transport: "webhook", deliveryId, timeFa }
+          { transport: "webhook", deliveryId, timeFa, allowStampedReplay: isOwnerStampedReplay }
         );
       }
     }
@@ -3201,8 +3218,18 @@ function resolveLocalizedMediaCategoryLabel(catSlug, catName) {
   return slug;
 }
 
+function stripTitleStatusBadges(str) {
+  return String(str || "")
+    .replace(/\[(?:OPEN\s+TASK|COMPLETED|TASK\s+DELIVERY|تسک\s*باز|تکمیل‌?شده)\]/gi, "")
+    .replace(/^\s*[:—\-|]+\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function formatMediaCardTitle(meta = {}, bodyText = "") {
   const canonicalId = String(meta.canonical_id || meta.canonicalId || "").trim();
+  const lifecycleStage = resolveMediaLifecycleStage({ ...meta, body: bodyText });
+  const localizedBadge = lifecycleStage === "COMPLETED" ? "[تکمیل‌شده]" : "[تسک باز]";
   const knownUids = [];
   for (const src of [canonicalId, meta.task_uid, meta.taskUid, meta.title, meta.title_en, meta.title_fa]) {
     const s = String(src || "");
@@ -3250,17 +3277,29 @@ function formatMediaCardTitle(meta = {}, bodyText = "") {
     return truncateAtWordBoundary(deduped, maxBudget);
   };
 
-  if (enRaw && faRaw) {
+  const canonicalCompareKey = (raw) =>
+    stripTitleStatusBadges(stripDuplicateTaskUidEchoes(cleanSnippet(raw, 600), knownUids))
+      .toLowerCase()
+      .replace(/[^a-z0-9\u0600-\u06FF]+/g, " ")
+      .trim();
+
+  const enCoreKey = canonicalCompareKey(enRaw);
+  const faCoreKey = canonicalCompareKey(faRaw);
+  const faIsAbsentOrEcho = !faRaw || !faCoreKey || (Boolean(enCoreKey) && faCoreKey === enCoreKey);
+
+  if (enRaw && !faIsAbsentOrEcho) {
     const enPart = normalizeHalf(enRaw, 125);
     const faPart = normalizeHalf(faRaw, 125);
     if (enPart && faPart) {
       return `${enPart} | ${faPart}`;
     }
-    return enPart || faPart;
+    const singleFallback = normalizeHalf(stripTitleStatusBadges(enPart || faPart || canonicalId || "دیسکاشن رسمی متارنگ"), 205);
+    return `${localizedBadge} ${singleFallback || canonicalId || "دیسکاشن رسمی متارنگ"}`.trim();
   }
 
-  const single = normalizeHalf(enRaw || faRaw || canonicalId || "دیسکاشن رسمی متارنگ", 220);
-  return single || canonicalId || "دیسکاشن رسمی متارنگ";
+  const singleSource = stripTitleStatusBadges(enRaw || faRaw || canonicalId || "دیسکاشن رسمی متارنگ");
+  const single = normalizeHalf(singleSource || canonicalId || "دیسکاشن رسمی متارنگ", 205);
+  return `${localizedBadge} ${single || canonicalId || "دیسکاشن رسمی متارنگ"}`.trim();
 }
 
 function extractPreferredPersianTaskTitle(meta = {}, bodyText = "", knownUids = []) {
@@ -3514,175 +3553,218 @@ async function dispatchAuthoritativeMediaPackage(payload = {}, env = {}, options
   const fallbackCanonicalId = canonicalId || (discNum ? `DISC-${discNum}` : "");
 
   // Shared canonical lock keys across RPC, HTTP /api/media-package, and GitHub discussion webhooks
+  // Canonicalized strictly by (discussion_number, lifecycle_state) unless explicit owner-stamped replay
   const stampLockKey = broadcastStamp && discNum ? `media_brief_sent:${discNum}:${broadcastStamp}` : "";
   const pkgLockKey = discNum ? `media_pkg_sent:${discNum}:${lifecycleStage}` : "";
   const canonicalLockKey = canonicalId ? `media_canonical_sent:${canonicalId}:${lifecycleStage}` : "";
-  const lockKeysToCheck = stampLockKey
+  const isExplicitStampedReplay = Boolean(stampLockKey && options.allowStampedReplay);
+  const lockKeysToCheck = isExplicitStampedReplay
     ? [stampLockKey]
-    : [pkgLockKey, canonicalLockKey].filter(Boolean);
-  const lockKeysToPersist = [...new Set([stampLockKey, pkgLockKey, canonicalLockKey].filter(Boolean))];
+    : [pkgLockKey, canonicalLockKey, stampLockKey].filter(Boolean);
+  const lockKeysToPersist = [...new Set([pkgLockKey, canonicalLockKey, stampLockKey].filter(Boolean))];
+  const inFlightKeys = isExplicitStampedReplay
+    ? [stampLockKey]
+    : [...new Set([pkgLockKey, canonicalLockKey].filter(Boolean))];
 
-  const lockMap = getMediaDedupLockMap(env);
-  const nowMs = Date.now();
-  for (const [k, exp] of lockMap.entries()) {
-    if (exp <= nowMs) lockMap.delete(k);
-  }
-
-  // 1. Synchronous isolate-memory lock check (blocks sub-second RPC vs webhook race)
-  for (const lk of lockKeysToCheck) {
-    if (lockMap.has(lk)) {
+  const inFlightMap = getMediaInFlightLockMap(env);
+  for (const fk of inFlightKeys) {
+    if (inFlightMap.has(fk)) {
+      try {
+        await inFlightMap.get(fk);
+      } catch {}
       return {
         ok: true,
         deduplicated: true,
+        in_flight: true,
         sent: 0,
         discussion_number: discNum || null,
         canonical_id: fallbackCanonicalId || null,
         lifecycle_stage: lifecycleStage,
-        lock_key: lk,
+        lock_key: fk,
       };
     }
   }
 
-  // 2. Reserve isolate-memory locks IMMEDIATELY before any await to prevent concurrent interleaving
-  const lockExp = nowMs + MEDIA_PKG_IDEMPOTENCY_TTL_SEC * 1000;
-  for (const lk of lockKeysToPersist) {
-    lockMap.set(lk, lockExp);
+  let resolveInFlight;
+  const inFlightPromise = new Promise((resolve) => {
+    resolveInFlight = resolve;
+  });
+  for (const fk of inFlightKeys) {
+    inFlightMap.set(fk, inFlightPromise);
   }
 
-  const releaseLocks = async () => {
+  try {
+    const lockMap = getMediaDedupLockMap(env);
+    const nowMs = Date.now();
+    for (const [k, exp] of lockMap.entries()) {
+      if (exp <= nowMs) lockMap.delete(k);
+    }
+
+    // 1. Synchronous isolate-memory lock check (blocks sub-second RPC vs webhook race)
+    for (const lk of lockKeysToCheck) {
+      if (lockMap.has(lk)) {
+        return {
+          ok: true,
+          deduplicated: true,
+          sent: 0,
+          discussion_number: discNum || null,
+          canonical_id: fallbackCanonicalId || null,
+          lifecycle_stage: lifecycleStage,
+          lock_key: lk,
+        };
+      }
+    }
+
+    // 2. Reserve isolate-memory locks IMMEDIATELY before any await to prevent concurrent interleaving
+    const lockExp = nowMs + MEDIA_PKG_IDEMPOTENCY_TTL_SEC * 1000;
     for (const lk of lockKeysToPersist) {
-      lockMap.delete(lk);
-      await ephemeralCacheDelete(lk, env);
+      lockMap.set(lk, lockExp);
     }
-  };
 
-  // 3. Cross-isolate Cloudflare Cache API (`caches.default`) + isolate LRU check (0 KV.put writes)
-  for (const lk of lockKeysToCheck) {
-    const existing = await ephemeralCacheGet(lk, env);
-    if (existing === "1") {
-      return {
-        ok: true,
-        deduplicated: true,
-        sent: 0,
-        discussion_number: discNum || null,
-        canonical_id: fallbackCanonicalId || null,
-        lifecycle_stage: lifecycleStage,
-        lock_key: lk,
-      };
+    const releaseLocks = async () => {
+      for (const lk of lockKeysToPersist) {
+        lockMap.delete(lk);
+        await ephemeralCacheDelete(lk, env);
+      }
+    };
+
+    // 3. Cross-isolate Cloudflare Cache API (`caches.default`) + isolate LRU check (0 KV.put writes)
+    for (const lk of lockKeysToCheck) {
+      const existing = await ephemeralCacheGet(lk, env);
+      if (existing === "1") {
+        return {
+          ok: true,
+          deduplicated: true,
+          sent: 0,
+          discussion_number: discNum || null,
+          canonical_id: fallbackCanonicalId || null,
+          lifecycle_stage: lifecycleStage,
+          lock_key: lk,
+        };
+      }
     }
-  }
-  // Persist canonical stage locks BEFORE Bale HTTP send so concurrent isolates see the lock with 0 KV writes
-  for (const lk of lockKeysToPersist) {
-    await ephemeralCachePut(lk, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
-  }
-  if (discNum) {
-    await ephemeralCachePut(`media_brief_created:${discNum}`, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
-  }
+    // Persist canonical stage locks BEFORE Bale HTTP send with explicit Cache-Control: public, max-age=604800 (0 KV writes)
+    for (const lk of lockKeysToPersist) {
+      await ephemeralCachePut(lk, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
+    }
+    if (discNum) {
+      await ephemeralCachePut(`media_brief_created:${discNum}`, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
+    }
 
-  // 4. Optional queue lookup if sheetRow wasn't supplied in payload/body
-  if (!sheetRow && (discNum || canonicalId)) {
-    try {
-      const qResp = await fetch("https://raw.githubusercontent.com/WORLD-OF-METARANG/task-hub/main/ledger/discussions-publication-queue.json");
-      if (qResp.ok) {
-        const qJson = await qResp.json();
-        const qItems = Array.isArray(qJson.items) ? qJson.items : [];
-        const idx = qItems.findIndex(
-          (it) =>
-            (discNum && Number(it.discussionNumber) === Number(discNum)) ||
-            (canonicalId && it.canonicalId === canonicalId)
-        );
-        if (idx >= 0) {
-          sheetRow = Number(qItems[idx].sheetRow || idx + 2);
-          if (!canonicalId && qItems[idx].canonicalId) {
-            canonicalId = qItems[idx].canonicalId;
-            const resolvedCanKey = `media_canonical_sent:${canonicalId}:${lifecycleStage}`;
-            lockMap.set(resolvedCanKey, lockExp);
-            await ephemeralCachePut(resolvedCanKey, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
+    // 4. Optional queue lookup if sheetRow wasn't supplied in payload/body
+    if (!sheetRow && (discNum || canonicalId)) {
+      try {
+        const qResp = await fetch("https://raw.githubusercontent.com/WORLD-OF-METARANG/task-hub/main/ledger/discussions-publication-queue.json");
+        if (qResp.ok) {
+          const qJson = await qResp.json();
+          const qItems = Array.isArray(qJson.items) ? qJson.items : [];
+          const idx = qItems.findIndex(
+            (it) =>
+              (discNum && Number(it.discussionNumber) === Number(discNum)) ||
+              (canonicalId && it.canonicalId === canonicalId)
+          );
+          if (idx >= 0) {
+            sheetRow = Number(qItems[idx].sheetRow || idx + 2);
+            if (!canonicalId && qItems[idx].canonicalId) {
+              canonicalId = qItems[idx].canonicalId;
+              const resolvedCanKey = `media_canonical_sent:${canonicalId}:${lifecycleStage}`;
+              lockMap.set(resolvedCanKey, lockExp);
+              await ephemeralCachePut(resolvedCanKey, "1", MEDIA_PKG_IDEMPOTENCY_TTL_SEC, env);
+            }
           }
         }
-      }
-    } catch {}
-  }
+      } catch {}
+    }
 
-  const resolvedCanonicalId = canonicalId || fallbackCanonicalId || `DISC-${discNum || "NEW"}`;
-  const mediaCfg = await resolveRepoConfig("metarang-media", env);
-  const mediaChatId = String(payload.chat_id_override || mediaCfg.team_chat_id || "4320166284").trim();
-  const timeFa = ensureTehranTimestampLabel(options.timeFa || formatTehranMediaTimestamp(new Date()));
+    const resolvedCanonicalId = canonicalId || fallbackCanonicalId || `DISC-${discNum || "NEW"}`;
+    const mediaCfg = await resolveRepoConfig("metarang-media", env);
+    const mediaChatId = String(payload.chat_id_override || mediaCfg.team_chat_id || "4320166284").trim();
+    const timeFa = ensureTehranTimestampLabel(options.timeFa || formatTehranMediaTimestamp(new Date()));
 
-  const card = buildRichMediaSyndicationCard(
-    {
-      ...payload,
-      discussion_number: discNum,
-      canonical_id: resolvedCanonicalId,
-      sheet_row: sheetRow,
-      time_fa: timeFa,
-    },
-    env
-  );
+    const card = buildRichMediaSyndicationCard(
+      {
+        ...payload,
+        discussion_number: discNum,
+        canonical_id: resolvedCanonicalId,
+        sheet_row: sheetRow,
+        time_fa: timeFa,
+      },
+      env
+    );
 
-  const deliveryId =
-    options.deliveryId ||
-    `${options.transport || "rpc"}-media-${resolvedCanonicalId}-${lifecycleStage}`;
+    const deliveryId =
+      options.deliveryId ||
+      `${options.transport || "rpc"}-media-${resolvedCanonicalId}-${lifecycleStage}`;
 
-  const sendRes = await sendWithThreeBotPool(mediaChatId, card.text, env, {
-    repoName: "metarang-media",
-    eventType: "discussion",
-    deliveryId,
-    discNumber: discNum || null,
-  });
+    const sendRes = await sendWithThreeBotPool(mediaChatId, card.text, env, {
+      repoName: "metarang-media",
+      eventType: "discussion",
+      deliveryId,
+      discNumber: discNum || null,
+    });
 
-  if (!sendRes || !sendRes.ok) {
-    // Release locks on genuine delivery failure so the next cron retry succeeds
-    await releaseLocks();
+    if (!sendRes || !sendRes.ok) {
+      // Release locks on genuine delivery failure so the next cron retry succeeds
+      await releaseLocks();
+      return {
+        ok: false,
+        deduplicated: false,
+        sent: 0,
+        error: "BALE_MEDIA_DELIVERY_FAILED",
+        chat_id: mediaChatId,
+        discussion_number: discNum || null,
+        canonical_id: resolvedCanonicalId,
+        lifecycle_stage: lifecycleStage,
+      };
+    }
+
+    if (!sendRes.deduplicated) {
+      await dispatchToSubscribedGroups(
+        {
+          event_category: "media_packages",
+          event_badge_fa: "📣 بسته خبری و رسانه",
+          repo: card.targetRepoSlug,
+          repo_full_name: `${ALLOWED_ORG}/${card.targetRepoSlug}`,
+          project_title_fa: mediaCfg.project_title_fa || card.targetRepoSlug,
+          number: discNum || null,
+          title: card.discTitle,
+          title_fa_translation: "",
+          author: payload.specialist_github || "metarang-media",
+          timestamp: timeFa,
+          repo_link: card.orgDiscUrl,
+          labels: card.catSlug,
+          assignees_reviewers: "",
+          diff_stats: "",
+          xp_tier: payload.final_xp ? `+${payload.final_xp} XP` : "",
+          description_excerpt: card.faExcerpt || cleanSnippet(payload.body || "", 320),
+          delivery_id: deliveryId,
+        },
+        env,
+        sendWithThreeBotPool,
+        { alreadyNotifiedChatIds: [mediaChatId] }
+      );
+    }
+
     return {
-      ok: false,
-      deduplicated: false,
-      sent: 0,
-      error: "BALE_MEDIA_DELIVERY_FAILED",
+      ok: true,
+      deduplicated: Boolean(sendRes.deduplicated),
+      sent: sendRes.deduplicated ? 0 : 1,
       chat_id: mediaChatId,
       discussion_number: discNum || null,
       canonical_id: resolvedCanonicalId,
       lifecycle_stage: lifecycleStage,
+      sheet_row: sheetRow || null,
     };
+  } finally {
+    for (const fk of inFlightKeys) {
+      if (inFlightMap.get(fk) === inFlightPromise) {
+        inFlightMap.delete(fk);
+      }
+    }
+    if (typeof resolveInFlight === "function") {
+      resolveInFlight();
+    }
   }
-
-  if (!sendRes.deduplicated) {
-    await dispatchToSubscribedGroups(
-      {
-        event_category: "media_packages",
-        event_badge_fa: "📣 بسته خبری و رسانه",
-        repo: card.targetRepoSlug,
-        repo_full_name: `${ALLOWED_ORG}/${card.targetRepoSlug}`,
-        project_title_fa: mediaCfg.project_title_fa || card.targetRepoSlug,
-        number: discNum || null,
-        title: card.discTitle,
-        title_fa_translation: "",
-        author: payload.specialist_github || "metarang-media",
-        timestamp: timeFa,
-        repo_link: card.orgDiscUrl,
-        labels: card.catSlug,
-        assignees_reviewers: "",
-        diff_stats: "",
-        xp_tier: payload.final_xp ? `+${payload.final_xp} XP` : "",
-        description_excerpt: card.faExcerpt || cleanSnippet(payload.body || "", 320),
-        delivery_id: deliveryId,
-      },
-      env,
-      sendWithThreeBotPool,
-      { alreadyNotifiedChatIds: [mediaChatId] }
-    );
-  }
-
-  return {
-    ok: true,
-    deduplicated: Boolean(sendRes.deduplicated),
-    sent: sendRes.deduplicated ? 0 : 1,
-    chat_id: mediaChatId,
-    discussion_number: discNum || null,
-    canonical_id: resolvedCanonicalId,
-    lifecycle_stage: lifecycleStage,
-    sheet_row: sheetRow || null,
-  };
 }
 
 async function handleMediaPackageWebhook(request, env) {

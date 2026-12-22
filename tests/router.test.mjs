@@ -2029,6 +2029,125 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
 
     assert.ok(card.text.includes("🕒 زمان مخابره:") && card.text.includes("(IRST / UTC+03:30)"), "Timestamp must carry explicit (IRST / UTC+03:30) Tehran label");
   });
+
+  it("MR-PATH1-STEP4: prevents Discussion #219 concurrent duplicate broadcasts via in-flight Promise lock + Cache-Control: public, max-age=604800 (0 KV writes) and eliminates EN/FA title echo", async () => {
+    const sent = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/sendMessage")) {
+        // Introduce slight async latency so concurrent callers overlap in flight
+        await new Promise((r) => setTimeout(r, 20));
+        sent.push({ url: u, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 9700 + sent.length } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    };
+
+    const kvPutCalls = [];
+    const baseKv = createMemoryKV(seed);
+    const instrumentedKv = {
+      get: (k) => baseKv.get(k),
+      put: async (k, v, opts) => {
+        kvPutCalls.push({ key: k, opts });
+        return baseKv.put(k, v, opts);
+      },
+      delete: (k) => baseKv.delete(k),
+    };
+
+    const edgeCacheEntries = new Map();
+    const mockEdgeCache = {
+      async match(req) {
+        const hit = edgeCacheEntries.get(req.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req, res) {
+        edgeCacheEntries.set(req.url, res.clone());
+      },
+      async delete(req) {
+        return edgeCacheEntries.delete(req.url);
+      },
+    };
+
+    try {
+      const env = {
+        REPO_REGISTRY_KV: instrumentedKv,
+        EDGE_CACHE: mockEdgeCache,
+        GITHUB_WEBHOOK_SECRET: TEST_GH_SECRET,
+        XP_AWARD_HMAC_SECRET: TEST_GH_SECRET,
+        BALE_BOT_TOKEN_1: "test-token-1",
+        BALE_BOT_TOKEN_2: "test-token-2",
+        BALE_BOT_TOKEN_3: "test-token-3",
+        FALLBACK_DEV_CHAT_ID: "4812582801",
+      };
+
+      const rpc = new workerMod.BaleRouterRPC({}, env);
+      const payload219 = {
+        discussion_number: 219,
+        canonical_id: "TASK:MR-PATH1-STEP3-ZERO-HARDCODE-10TAB-SHEETS-AND-ABOUT-SCHEMA",
+        sheet_row: 185,
+        category_slug: "task-hub-announcements",
+        target_repo: "task-hub",
+        lifecycle_stage: "OPEN_TASK",
+        title: "[OPEN TASK] MR-PATH1-STEP3: 10-Tab Sheets Automation | [تسک باز] MR-PATH1-STEP3: 10-Tab Sheets Automation",
+      };
+
+      // Concurrent race: 2 RPC calls + 1 webhook call simultaneously for Discussion #219 OPEN_TASK
+      const webhookTasks = [];
+      const webhookReq = await signGitHubRequest(workerMod, "https://router.metarang.com/", "discussion", "disc-219-race", {
+        action: "created",
+        repository: { name: "metarang-media", full_name: "WORLD-OF-METARANG/metarang-media", owner: { login: "WORLD-OF-METARANG" } },
+        sender: { login: "world-of-metarang-governance-app[bot]", type: "Bot" },
+        discussion: {
+          number: 219,
+          title: payload219.title,
+          html_url: "https://github.com/orgs/WORLD-OF-METARANG/discussions/219",
+          category: { slug: "task-hub-announcements", name: "Announcements" },
+          body: "<!-- METARANG-CANONICAL-DISC-ID: TASK:MR-PATH1-STEP3-ZERO-HARDCODE-10TAB-SHEETS-AND-ABOUT-SCHEMA -->\n<!-- METARANG-SHEET-ROW: 185 -->",
+        },
+      });
+
+      const [r1, r2, whRes] = await Promise.all([
+        rpc.notifyMediaPackage(payload219),
+        rpc.notifyMediaPackage({ ...payload219, broadcast_stamp: "non-owner-stamp-219" }),
+        workerMod.default.fetch(webhookReq, env, { waitUntil(p) { webhookTasks.push(p); } }),
+      ]);
+      assert.equal(whRes.status, 200);
+      await Promise.all(webhookTasks);
+
+      assert.equal(sent.length, 1, "Concurrent Discussion #219 calls must produce strictly 1 Bale broadcast");
+      assert.equal(r1.sent + r2.sent, 1, "Exactly one concurrent RPC caller may send");
+      assert.equal(kvPutCalls.length, 0, "Media broadcast deduplication MUST perform strictly 0 KV.put writes");
+
+      // Verify explicit Cache-Control: public, max-age=604800 on caches.default synthetic Response
+      let foundMediaPkgCache = false;
+      for (const [url, resp] of edgeCacheEntries.entries()) {
+        if (url.includes(encodeURIComponent("media_pkg_sent:219:OPEN_TASK"))) {
+          foundMediaPkgCache = true;
+          assert.equal(resp.headers.get("Cache-Control"), "public, max-age=604800");
+        }
+      }
+      assert.ok(foundMediaPkgCache, "Canonical (219, OPEN_TASK) lock must be stored in caches.default with max-age=604800");
+
+      // Verify title echo suppression & localized status badge
+      const renderedTitleEcho = workerMod.formatMediaCardTitle({
+        title: "[OPEN TASK] MR-PATH1-STEP3: 10-Tab Sheets Automation | [تسک باز] MR-PATH1-STEP3: 10-Tab Sheets Automation",
+        lifecycle_stage: "OPEN_TASK",
+      });
+      assert.ok(renderedTitleEcho.startsWith("[تسک باز] "), `Expected [تسک باز] prefix, got: ${renderedTitleEcho}`);
+      assert.ok(!renderedTitleEcho.includes(" | "), `Echoed English text across | must be suppressed, got: ${renderedTitleEcho}`);
+
+      const renderedTitleAbsentFa = workerMod.formatMediaCardTitle({
+        title: "[COMPLETED] MR-PATH1-STEP3: 10-Tab Sheets Automation",
+        lifecycle_stage: "COMPLETED",
+      });
+      assert.ok(renderedTitleAbsentFa.startsWith("[تکمیل‌شده] "), `Expected [تکمیل‌شده] prefix, got: ${renderedTitleAbsentFa}`);
+      assert.ok(!renderedTitleAbsentFa.includes(" | "), `Absent Persian half must render a single clean title, got: ${renderedTitleAbsentFa}`);
+      assert.ok(!renderedTitleAbsentFa.includes("[COMPLETED]"), "Raw English [COMPLETED] badge must be replaced by localized [تکمیل‌شده]");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
 
 
