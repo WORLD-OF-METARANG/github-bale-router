@@ -280,6 +280,18 @@ import {
   enrichForensicLinksInText,
 } from "./src/forensic-links.js";
 import {
+  PRUNED_GITHUB_EVENTS,
+  ALLOWED_GITHUB_EVENTS,
+  MAX_WEBHOOK_PAYLOAD_BYTES,
+  GEMINI_TRANSLATION_MODELS,
+  shouldPruneGitHubEvent,
+  isPayloadOversized,
+  shouldTranslateIssueEvent,
+  shouldSkipTitleTranslation,
+  getCachedTranslation,
+  setCachedTranslation,
+} from "./src/webhook-guard.js";
+import {
   GLOBAL_ALERT_DEDUP_RING_KEY,
   GLOBAL_ALERT_DEDUP_RING_MAX,
   buildMediaRingKey,
@@ -618,7 +630,22 @@ export default {
       return new Response("PONG", { status: 200 });
     }
 
+    // Wave 1 Early Event Allowlist Fast-Exit (0 KV/AI calls, before body read/JSON parse)
+    if (shouldPruneGitHubEvent(eventType)) {
+      return jsonResponse({ ignored: true, reason: "event_pruned", event: eventType, delivery_id: deliveryId }, 202);
+    }
+
+    // Early Content-Length Ceiling Guard (> 512 KiB)
+    const contentLengthHeader = request.headers.get("Content-Length");
+    if (isPayloadOversized(contentLengthHeader, 0)) {
+      return jsonResponse(
+        { ignored: true, reason: "payload_too_large", event: eventType, max_bytes: MAX_WEBHOOK_PAYLOAD_BYTES },
+        202
+      );
+    }
+
     const rawBody = await request.text();
+    const rawByteLength = new TextEncoder().encode(rawBody).byteLength;
 
     // Verify HMAC SHA-256 Signature (Fail-Closed: SEC-BR-02)
     if (!env.GITHUB_WEBHOOK_SECRET) {
@@ -627,6 +654,20 @@ export default {
     const valid = await verifyGitHubSignature(rawBody, signature256, env.GITHUB_WEBHOOK_SECRET);
     if (!valid) {
       return jsonResponse({ error: "Invalid HMAC signature" }, 401);
+    }
+
+    // Post-HMAC Raw Payload Size Ceiling (> 512 KiB fast-handled without JSON/regex/AI calls)
+    if (isPayloadOversized(null, rawByteLength)) {
+      return jsonResponse(
+        {
+          ignored: true,
+          reason: "payload_too_large",
+          event: eventType,
+          bytes: rawByteLength,
+          max_bytes: MAX_WEBHOOK_PAYLOAD_BYTES,
+        },
+        202
+      );
     }
 
     let payload;
@@ -878,10 +919,18 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
     const createdMs = Date.parse(issue.created_at || 0);
     const updatedMs = Date.parse(issue.updated_at || 0);
 
-    const translatedTitle =
-      repoConfig.enable_translation !== false && ["opened", "labeled"].includes(action)
-        ? await translateTitle(issueTitle, env)
-        : "";
+    // B) Central Security Channel (5598386950) predicate computed early to gate redundant translation calls
+    const routeToCentralSecurity =
+      (action === "opened" && isSecurityIssue) ||
+      (action === "labeled" && addedLabelIsSecurity && Math.abs(updatedMs - createdMs) > 5000);
+
+    const translatedTitle = shouldTranslateIssueEvent({
+      action,
+      routeToCentralSecurity,
+      enableTranslation: repoConfig.enable_translation !== false,
+    })
+      ? await translateTitle(issueTitle, env)
+      : "";
 
     // A) Central Tasks Channel (4894352955)
     if (action === "opened" && isTaskOrFeature) {
@@ -906,11 +955,6 @@ async function processGitHubEvent(eventType, deliveryId, payload, env) {
       );
       queueMessage(CENTRAL_CHANNELS.TASKS_AND_FEATURES, taskLines.join("\n"));
     }
-
-    // B) Central Security Channel (5598386950)
-    const routeToCentralSecurity =
-      (action === "opened" && isSecurityIssue) ||
-      (action === "labeled" && addedLabelIsSecurity && Math.abs(updatedMs - createdMs) > 5000);
 
     if (routeToCentralSecurity) {
       const forensicRefs = extractForensicReferencesFromIssue(issueBody, repoName);
@@ -1891,9 +1935,13 @@ async function getGlossary(env) {
 
 async function translateTitle(title, env) {
   const clean = (title || "").trim();
-  // Quota Guard: skip if too short or already contains Persian characters
-  if (clean.length < 4 || /[\u0600-\u06FF]/.test(clean)) {
+  // Quota Guard: skip if too short, already Persian, or ASCII identifier-only
+  if (shouldSkipTitleTranslation(clean)) {
     return "";
+  }
+  const cached = getCachedTranslation(clean);
+  if (cached) {
+    return cached;
   }
 
   const glossary = await getGlossary(env);
@@ -1922,10 +1970,9 @@ async function translateTitle(title, env) {
 
   let rawTranslated = "";
 
-  // Primary & Secondary Gemini Chain: gemini-3.8-flash -> gemini-3.5-flash-lite
+  // Primary & Secondary Gemini Chain: gemini-2.5-flash -> gemini-2.5-flash-lite
   if (env.GEMINI_API_KEY) {
-    const geminiModels = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
-    for (const modelName of geminiModels) {
+    for (const modelName of GEMINI_TRANSLATION_MODELS) {
       if (rawTranslated) break;
       try {
         const resp = await fetch(
@@ -1942,8 +1989,12 @@ async function translateTitle(title, env) {
         if (resp.ok) {
           const data = await resp.json();
           rawTranslated = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+        } else {
+          console.warn(JSON.stringify({ component: "translate_title", model: modelName, status: resp.status }));
         }
-      } catch {}
+      } catch (err) {
+        console.warn(JSON.stringify({ component: "translate_title", model: modelName, error: err?.message || String(err) }));
+      }
     }
   }
 
@@ -1956,7 +2007,9 @@ async function translateTitle(title, env) {
         target_lang: "persian"
       });
       rawTranslated = (aiRes?.translated_text || "").trim();
-    } catch {}
+    } catch (err) {
+      console.warn(JSON.stringify({ component: "translate_title_cf_ai", error: err?.message || String(err) }));
+    }
   }
 
   if (!rawTranslated) return "";
@@ -1973,7 +2026,11 @@ async function translateTitle(title, env) {
     finalOut = finalOut.replace(fixRegex, goodWord);
   }
 
-  return finalOut.trim();
+  const trimmed = finalOut.trim();
+  if (trimmed) {
+    setCachedTranslation(clean, trimmed);
+  }
+  return trimmed;
 }
 
 /**

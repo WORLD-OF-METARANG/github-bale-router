@@ -1176,18 +1176,10 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
       await Promise.all(waitTasks);
       assert.equal(sent.length, 0, "Bot pull_request_review.submitted VETO MUST be suppressed in favor of canonical check_run");
 
-      // 4b. Canonical check_run (governance-arbitration-quorum failure) parses 4/5 APPROVE + 1/5 VETO accurately (never 0/5!)
+      // 4b. Wave 1 Cloudflare Burn Arrest: check_run webhooks are fast-pruned at entry (202 event_pruned, 0 KV/AI/Bale calls);
+      // canonical arbitration VETO alerts are delivered via BaleRouterRPC.notifyArbitrationVerdict (verified in step 5 below).
       sent.length = 0;
       waitTasks.length = 0;
-      const checkRunSummaryTable = [
-        "| Arbiter | Vote | Rule Codes |",
-        "| :--- | :---: | :--- |",
-        "| `arbiter:task-hub` | ✅ APPROVE | `TH-PASS` |",
-        "| `arbiter:ci-actions` | ✅ APPROVE | `CI-PASS` |",
-        "| `arbiter:repo-topology-code-graph` | ✅ APPROVE | `TOPO-PASS` |",
-        "| `arbiter:metarang-media-docs` | ✅ APPROVE | `DOC-PASS` |",
-        "| `arbiter:audit-engine` | ⛔ VETO | `AUD-01` |",
-      ].join("\n");
       const crReq = await signGitHubRequest(
         workerMod,
         "https://router.metarang.com/",
@@ -1207,24 +1199,16 @@ describe("WORLD-OF-METARANG GitHub-to-Bale Router v2.3.0", async () => {
             name: "governance-arbitration-quorum",
             conclusion: "failure",
             head_sha: "abc1234567890def",
-            html_url: "https://github.com/WORLD-OF-METARANG/task-hub/runs/987654",
-            pull_requests: [{ number: 115 }],
-            output: {
-              title: "Arbitration Quorum VETO (4/5 approved, 1/5 veto)",
-              summary: checkRunSummaryTable,
-            },
           },
         }
       );
       const crRes = await workerMod.default.fetch(crReq, env, { waitUntil(p) { waitTasks.push(p); } });
-      assert.equal(crRes.status, 200);
+      assert.equal(crRes.status, 202);
+      const crJson = await crRes.json();
+      assert.equal(crJson.ignored, true);
+      assert.equal(crJson.reason, "event_pruned");
       await Promise.all(waitTasks);
-      assert.equal(sent.length, 2, "Canonical check_run VETO dispatches strictly once to team chat + MAIN_PRS");
-      assert.ok(sent[0].body.text.includes("⛔ هشدار وتو شورای داوری حاکمیتی (VETO)"));
-      assert.ok(sent[0].body.text.includes("4/5 تأیید | 1/5 وتو"), `Expected 4/5 approved | 1/5 veto, got:\n${sent[0].body.text}`);
-      assert.ok(!sent[0].body.text.includes("0/5 تأیید"), "Must NEVER emit misparsed 0/5 VETO card");
-      assert.ok(sent[0].body.text.includes("arbiter:audit-engine"));
-      assert.ok(!sent[0].body.text.includes("داور(های) وتوکننده: arbiter:task-hub"), "Approving arbiters must NOT be listed as vetoing arbiters");
+      assert.equal(sent.length, 0, "Pruned check_run webhook must emit 0 Bale messages (use BaleRouterRPC for VETO alerts)");
 
       // 5. Dedicated VETO alert via BaleRouterRPC.notifyArbitrationVerdict
       sent.length = 0;
